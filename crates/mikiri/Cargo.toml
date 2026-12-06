@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 guard = { path = "../guard" }
-jiff = "=1.0.1"
+jiff = "=1.0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "=9.7.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 arrow-array = { version = "60.1.0", default-features = false }
 arrow-schema = { version = "60.1.0", default-features = false }
 libm = "0.2.16"
