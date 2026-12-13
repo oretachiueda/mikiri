@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-nautilus-interactive-brokers = { version = "=0.68.0", default-features = false }
-ibapi = { version = "=5.0.0", default-features = false, features = ["async"] }
+nautilus-interactive-brokers = { version = "=0.69.0", default-features = false }
+ibapi = { version = "=6.2.0", default-features = false, features = ["async"] }
 futures = "0.3"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
