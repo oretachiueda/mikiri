@@ -8,12 +8,13 @@
 
 ## 1. 비공개 저장소
 
-- 목표·자본·역할, 결정 기록, 연구 문서는 비공개 저장소에 있다. `~/projects/Mikiri-private`가 있으면 세션을 시작할 때 그 `AGENTS.md`와 `docs/DECISIONS.md`를 읽는다. 체크아웃에 `AGENTS.md`가 없으면 `git -C ~/projects/Mikiri-private show main:AGENTS.md`로 읽는다. 작업자는 읽기만 한다.
+- 목표·자본·역할, 결정 기록, 연구 문서는 비공개 저장소에 있다. `~/projects/Mikiri-private`가 있으면 세션을 시작할 때 그 `AGENTS.md`와 `docs/DECISIONS.md`를 읽는다. 체크아웃에 `AGENTS.md`가 없으면 `git -C ~/projects/Mikiri-private show main:AGENTS.md`로 읽는다. 작업자의 쓰기 범위는 그 `AGENTS.md`를 따른다.
 - 진행 상황은 이 파일에 적지 않는다.
 
 ## 2. 리뷰
 
-- merge는 사람이 승인한다.
+- 일반 변경은 §7의 검사와 리뷰를 통과하면 대표 세션(사용자와 대화 중인 에이전트)이 merge한다.
+- **주문·실계좌 관련 변경은 사람이 승인한 뒤에만 merge한다.** `crates/saxo`, `crates/saxo-node`, `crates/forward`, `crates/paper-order`, `crates/guard`, `LIVE_ENABLED`, 한도·킬스위치, 그 밖에 주문을 내거나 막는 동작을 바꾸는 변경(의존성 갱신 포함)이 해당한다. 애매하면 해당하는 것으로 본다.
 - 리뷰어는 구현자와 다른 모델 계열이다. 지적은 바로 고침·고려·참고·기각으로 나누고, 자동으로 반영하지 않는다.
 - 리뷰 브리프에는 볼 항목마다 확인 방법과 결과를 한 줄씩 쓰게 한다. 지적이 0건이어도 무엇을 어떻게 봤는지 남아야 한다.
 
