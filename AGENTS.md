@@ -2,13 +2,13 @@
 
 미국 상장 주식과 ETF를 일봉 신호로 사고파는 완전 자동 매매를 연구하고 운영하는 저장소다. 보유 기간은 전략마다 사전등록에서 정한다.
 
-**이 파일이 프로젝트 지침의 정본이다.** Claude Code는 `CLAUDE.md`의 `@AGENTS.md`로 읽고, Codex·OpenCode는 이 파일을 직접 읽는다. 일반 작업 절차(pstack·ponytail)는 각 provider의 전역 지침을 따르고, 여기에는 이 저장소에만 해당하는 규칙만 적는다.
+**이 파일이 프로젝트 지침의 정본이다.** Claude Code는 `CLAUDE.md`의 `@AGENTS.md`로 읽고, 다른 에이전트는 이 파일을 직접 읽는다. 위임·검수·승인·보고의 일반 절차는 사용자의 전역 지침을 따르고, 여기에는 이 저장소에만 해당하는 규칙만 적는다. 사전등록과 검증 스킬이 절 번호를 참조하므로 번호를 바꾸지 않는다.
 
 원칙: **검증할 수 있는 만큼만 맡긴다.** 판단과 책임은 사람에게 남긴다.
 
 ## 1. 비공개 저장소
 
-- 목표·자본·역할, 결정 기록, 연구 문서는 비공개 저장소에 있다. `~/projects/Mikiri-private`가 있으면 세션을 시작할 때 그 `AGENTS.md`와 `docs/DECISIONS.md`를 읽는다. 작업자는 읽기만 한다.
+- 목표·자본·역할, 결정 기록, 연구 문서는 비공개 저장소에 있다. `~/projects/Mikiri-private`가 있으면 세션을 시작할 때 그 `AGENTS.md`와 `docs/DECISIONS.md`를 읽는다. 체크아웃에 `AGENTS.md`가 없으면 `git -C ~/projects/Mikiri-private show main:AGENTS.md`로 읽는다. 작업자는 읽기만 한다.
 - 진행 상황은 이 파일에 적지 않는다.
 
 ## 2. 리뷰
@@ -59,6 +59,7 @@
 - 킬스위치, 최대 포지션, 일일 손실 한도, 일일 주문 수 상한은 필수다. 설정이 없거나 맞지 않거나 만료됐으면 주문 없이 멈춘다(fail closed).
 - 주문과 장부 쓰기는 원자적이고 멱등이다. 같은 주문 의도는 키로 중복을 막고, 재시도해도 중복이 없다는 테스트를 둔다.
 - 실거래 프로세스는 panic으로 죽으면 안 된다. 테스트가 아닌 코드의 `unwrap()`은 clippy가 막는다.
+- 에이전트는 사람이 함께 있는 시험 세션 밖에서 주문 명령을 직접 실행하지 않는다. 거절을 확인하려는 목적이어도 안 된다. 거절 경로는 오프라인 테스트로 증명한다.
 - 주문은 정수 주식 단위로 낸다. TWS API는 소수점·금액 지정 주문을 받지 않는다.
 - 모의계좌 통과는 실거래 승인이 아니다. 실계좌 연결, 자금 단계 변경, 한도 변경에는 사람의 명시적 승인이 필요하다.
 - IB의 주 1회 휴대폰 인증은 사람이 한다. 운영 일정과 경보에 넣는다.
@@ -74,21 +75,16 @@ cargo deny --locked check
 pre-commit run --all-files
 ```
 
-- 체크아웃마다 처음 한 번 `pre-commit install`을 실행한다. 커밋할 때 gitleaks, typos, actionlint, zizmor, ruff, cargo fmt가 돈다.
+- 새로 clone하면 처음 한 번 `pre-commit install`을 실행한다(worktree는 원래 저장소의 훅을 같이 쓴다). 커밋할 때 gitleaks, typos, actionlint, zizmor, ruff, cargo fmt가 돈다.
 - CI(`.github/workflows/ci.yml`, ubuntu-24.04-arm)는 같은 검사에 gitleaks 전체 이력 검사를 더한다. Actions는 커밋 SHA로 고정하고 Dependabot이 올린다.
 - 실제 동작은 `verify-mikiri` 스킬(`.agents/skills/verify-mikiri`, Claude는 `.claude/skills/`의 링크)로 확인한다. verify 스킬을 새로 만들지 않고, 사용자가 쓰는 기능이 바뀌면 그 스킬의 기능 맵을 같은 PR에서 고친다.
-- 도입 시점이 정해진 도구:
-  - proptest: 비용·주문·사이징 코드가 처음 생길 때 같이 넣는다.
-  - cargo-mutants: 같은 코드에 주 1회 돌린다.
-  - pytest: `stats/`에 첫 판정 코드가 생길 때 넣는다.
-  - 보안 감사(Cloudflare security-audit-skill): 실거래 단계 전에 한 번 한다.
+- 비용·주문·사이징 코드를 새로 만들면 proptest를 같이 넣는다. 같은 코드에 cargo-mutants를 주 1회 돌린다(지금 `.github/workflows/mutants.yml`은 `guard`만 돌린다).
+- 실거래 단계 전에 보안 감사(Cloudflare security-audit-skill)를 한 번 한다.
 - 의존성은 꼭 필요할 때만 추가한다. cargo-deny가 라이선스·보안 권고·출처를 검사한다.
 - Rust 코드의 정의·참조·호출부는 rust-analyzer로 찾는다. Claude는 프로젝트 플러그인(`.claude/settings.json`)으로, 다른 에이전트는 `rust-analyzer` CLI와 `cargo check`로 쓴다. 이름 grep만으로 호출부를 다 찾았다고 판단하지 않는다.
-- Nautilus 개념과 사용 예는 context7 MCP로 찾는다. context7은 저장소가 아니라 각 에이전트의 전역 설정에 둔다(`https://mcp.context7.com/mcp`). context7 결과는 Python API 위주라서, Rust API는 고정한 버전의 docs.rs나 `cargo doc`으로 확인한다. 기억으로 API를 추측하지 않는다.
+- Nautilus 개념과 사용 예는 context7 MCP가 설정돼 있으면 그것으로, 없으면 공식 문서로 찾는다. context7은 저장소가 아니라 각 에이전트의 전역 설정에 둔다. context7 결과는 Python API 위주라서, Rust API는 고정한 버전의 docs.rs나 `cargo doc`으로 확인한다. 기억으로 API를 추측하지 않는다.
 
 ## 8. 작업 방식
 
-- 위임 브리프의 첫 줄에 `done means:`로 관찰 가능한 완료 조건을 쓴다.
 - task 하나에 PR 하나, squash merge. `main`에 직접 커밋하지 않고 worktree에서 작업한다.
 - 완료는 실제 명령 출력으로 증명한다. 테스트 통과만으로 대신하지 않는다.
-- 보고는 결론을 먼저 쓰고, 숫자에 출처를 붙이고, 관측과 추정을 구분한다.
