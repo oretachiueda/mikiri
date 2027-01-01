@@ -1,0 +1,7 @@
+# Runs once in every new Orca worktree. Never copy or share secrets, data/, live/, or target/ here.
+scripts:
+  setup: |
+    export PATH="$HOME/.cargo/bin:$PATH"
+    cargo fetch --locked
+    (cd stats && uv sync --locked)
+setupAgentStartupPolicy: wait-for-setup
