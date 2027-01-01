@@ -108,8 +108,11 @@ PY_FORWARD
 
 The CLI tests cover LIVE refusal and invalid plan or journal preflight before login. The forward strategy tests run SIM against a loopback Saxo server with a real Nautilus LiveNode. They cover the two-leg trading day, an already completed restart, a working stop restored on restart, and a broker stop fill with zero market exit orders.
 
+For entry, the server timestamp must reach the leg's window start. Both server and receipt timestamps must be within five seconds behind or two seconds ahead of the decision clock. With the server timestamp frozen before the window, expect `frozen server quote: missed late, broker writes=0`. These limits do not delay exits or stop cancellation.
+
 ```bash
 cargo nextest run -p saxo-node -p forward -p saxo --locked
+cargo test -p saxo-node --locked forward_frozen_server_quote -- --nocapture
 cargo test -p saxo-node --locked forward_export_sample -- --ignored --nocapture
 ```
 

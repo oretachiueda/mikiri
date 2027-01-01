@@ -155,6 +155,15 @@ fn side(direction: &Direction) -> Side {
     }
 }
 
+fn forward_quote(tick: &QuoteTick) -> anyhow::Result<Quote> {
+    Ok(Quote {
+        bid_milli: serde_json::from_str::<Milli>(&tick.bid_price.to_string())?.0,
+        ask_milli: serde_json::from_str::<Milli>(&tick.ask_price.to_string())?.0,
+        ts_event: OffsetDateTime::from_unix_timestamp_nanos(i128::from(tick.ts_event.as_u64()))?,
+        ts_init: OffsetDateTime::from_unix_timestamp_nanos(i128::from(tick.ts_init.as_u64()))?,
+    })
+}
+
 fn order_state(status: OrderStatus) -> OrderState {
     match status {
         OrderStatus::Accepted
@@ -852,12 +861,7 @@ impl DataActor for Forward {
         if quote.instrument_id != self.instrument || self.finished() {
             return Ok(());
         }
-        match serde_json::from_str::<Milli>(&quote.bid_price.to_string()).and_then(|bid| {
-            serde_json::from_str::<Milli>(&quote.ask_price.to_string()).map(|ask| Quote {
-                bid_milli: bid.0,
-                ask_milli: ask.0,
-            })
-        }) {
+        match forward_quote(quote) {
             Ok(quote) => {
                 self.quote = Some(quote);
                 self.tick();
