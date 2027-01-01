@@ -304,6 +304,8 @@ mod tests {
             Some(Quote {
                 bid_milli: ask - 1,
                 ask_milli: ask,
+                ts_event: now(),
+                ts_init: now(),
             }),
             None,
             plan,

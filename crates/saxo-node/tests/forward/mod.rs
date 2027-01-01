@@ -19,6 +19,7 @@ struct Exchange {
     net: i64,
     trigger_stop: bool,
     trigger_on_poll: bool,
+    frozen_quote_time: Option<OffsetDateTime>,
 }
 
 impl Exchange {
@@ -182,6 +183,12 @@ impl Exchange {
                 let mut body = market_data(method, path)
                     .unwrap_or_else(|| panic!("unexpected {method} {path}"));
                 if route == "/trade/v1/infoprices" {
+                    body["LastUpdated"] = json!(
+                        self.frozen_quote_time
+                            .unwrap_or_else(OffsetDateTime::now_utc)
+                            .format(&Rfc3339)
+                            .expect("timestamp")
+                    );
                     body["Quote"]["Bid"] = json!(131.377);
                     body["Quote"]["Ask"] = json!(131.402);
                 }
@@ -306,10 +313,11 @@ enum Scenario {
     Day,
     Stop,
     RestartStop,
+    FrozenQuote,
 }
 
 fn scenario(case: Scenario, sample: bool) {
-    let trigger_stop = case != Scenario::Day;
+    let stop_only = case != Scenario::Day;
     let restart_open = case == Scenario::RestartStop;
     let _serial = SERIAL
         .lock()
@@ -333,9 +341,12 @@ fn scenario(case: Scenario, sample: bool) {
         *TEST_BASE.lock().expect("test base") = Some(base);
         let _base = FakeBase(handle);
         let start = OffsetDateTime::now_utc();
+        if case == Scenario::FrozenQuote {
+            exchange.lock().expect("exchange").frozen_quote_time = Some(start);
+        }
         fs::write(
             &path,
-            plan_text(start, trigger_stop, if restart_open { 34 } else { 8 }),
+            plan_text(start, stop_only, if restart_open { 34 } else { 8 }),
         )
         .expect("write plan");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("permissions");
@@ -380,7 +391,20 @@ fn scenario(case: Scenario, sample: bool) {
             .iter()
             .map(|row| (row.leg.as_str(), row.action, row.status))
             .collect();
-        let expected = if trigger_stop {
+        if case == Scenario::FrozenQuote {
+            assert_eq!(
+                shape,
+                [
+                    ("B", Action::Declare, Status::Scheduled),
+                    ("B", Action::Entry, Status::Missed),
+                ]
+            );
+            assert_eq!(rows[1].reason.as_deref(), Some("late"));
+            assert!(exchange.lock().expect("exchange").requests.is_empty());
+            println!("frozen server quote: missed late, broker writes=0");
+            return;
+        }
+        let expected = if stop_only {
             vec![
                 ("B", Action::Declare, Status::Scheduled),
                 ("B", Action::Declare, Status::Scheduled),
@@ -415,7 +439,7 @@ fn scenario(case: Scenario, sample: bool) {
         let before = {
             let exchange = exchange.lock().expect("exchange");
             let actual = commands(&exchange);
-            let expected = if trigger_stop {
+            let expected = if stop_only {
                 "POST PATCH"
             } else {
                 "POST POST POST PATCH DELETE POST"
@@ -425,7 +449,7 @@ fn scenario(case: Scenario, sample: bool) {
             println!("broker writes {actual} units_net={}", exchange.net);
             exchange.requests.clone()
         };
-        if !trigger_stop && !sample {
+        if !stop_only && !sample {
             let original = fs::read(&ledger).expect("ledger");
             run_fake(&args);
             assert_eq!(exchange.lock().expect("exchange").requests, before);
@@ -461,6 +485,11 @@ fn assert_fill_rows(rows: &[Row]) {
             assert_eq!(row.realized_pnl_jpy_ex_swap.map(|x| x.0), Some(-68_000));
         }
     }
+}
+
+#[test]
+fn forward_frozen_server_quote_misses_entry_without_orders() {
+    scenario(Scenario::FrozenQuote, false);
 }
 
 #[test]
