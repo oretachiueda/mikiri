@@ -9,6 +9,9 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Must match the ibapi version that nautilus-interactive-brokers pins. Raise both together.
+      - dependency-name: ibapi
   - package-ecosystem: uv
     directory: /stats
     schedule:
