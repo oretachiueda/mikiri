@@ -1,11 +1,11 @@
 # Saxo SIM offline refusals
 
-`saxo-node` accepts `check`, `sim-roundtrip`, `forward`, and `serve` only for SIM. These checks exercise refusals before a browser or network connection using synthetic files.
+`saxo-node` accepts `check`, `sim-roundtrip`, `forward`, `serve`, and `recover` only for SIM. These checks exercise refusals before a browser or network connection using synthetic files.
 
 ## Sub-features
 
-- All four commands reject live, missing arguments, invalid redirects and key files with permissions other than 600.
-- An existing kill file stops all four commands before login.
+- All five commands reject live, missing arguments, invalid redirects and key files with permissions other than 600.
+- An existing kill file stops every command except `recover` before login. Recovery leaves the file in place.
 
 ## How to get to it (user POV)
 
@@ -165,6 +165,46 @@ with tempfile.TemporaryDirectory(prefix="saxo-serve-offline-") as d:
 print("serve-offline-refusals-ok")
 PY_SERVE
 ```
+
+## Recover a SIM journal
+
+For a human-run recovery, stop the supervisor and forward process first. Leave the kill file in place. Check the intended SIM account in the broker UI and settle all USD/JPY orders and positions there. Keep it flat throughout recovery. Pass the same plan, journal, key files, kill path, redirect and any halt path as for forward.
+
+```text
+saxo-node recover --env sim --plan PLAN --journal JOURNAL --app-key-file APP --account-key-file ACCOUNT --kill-file KILL --redirect http://localhost:34567/cb [--halt-file HALT]
+```
+
+The command acquires both locks and requires terminal input. A clean journal prints `nothing to recover` and exits 0 before login. Otherwise it opens a SIM browser login. Broker reads require one active SIM account and two flat snapshots at least three seconds apart, with the complete activity history between them. A missing declaration needs ten minutes since declaration or dispatch, whichever is later. An unresolved cancel ends when its order has a terminal journal outcome, including a stop fill. A manual close needs exact opposite fills after entry for one open leg. An active halt, incomplete evidence or an ambiguous match fails closed with exit 6.
+
+Check the table before typing exactly `RECOVER`. Recovery appends to a mode-600 temporary copy, checks replay, then publishes a sanitized `recover-<sha256>.json` beside the journal before atomically replacing the journal. A crash before replacement can leave temporary files or unused evidence. The journal remains unchanged until replacement, and a retry after replacement finds the complete set of rows. For a manual close spanning orders the journal identifies the last fill's order and the evidence lists each fill. A kill file still blocks the engine. The human removes it only after checking both the broker and journal.
+
+Offline verification uses loopback and absent credentials. The command below must exit 6, print `recover: terminal stdin required` to stderr and preserve the journal and kill file without creating any evidence.
+
+```bash
+python3 - <<'PY_RECOVER'
+from pathlib import Path
+import subprocess, tempfile
+with tempfile.TemporaryDirectory(prefix="saxo-recover-") as d:
+    root = Path(d)
+    plan, journal, kill = (root / n for n in ("plan", "journal", "kill"))
+    fixture = Path("crates/saxo-node/tests/cli.rs").read_text()
+    plan.write_text(fixture.split('const FORWARD_PLAN: &str = r#"', 1)[1].split('"#;', 1)[0].replace("SYNTH.SAXO", "USD/JPY.SAXO"))
+    plan.chmod(0o600)
+    journal.touch()
+    kill.touch()
+    args = ["target/debug/saxo-node", "recover", "--env", "sim", "--plan", str(plan),
+            "--journal", str(journal), "--kill-file", str(kill), "--app-key-file", str(root/"absent-app"),
+            "--account-key-file", str(root/"absent-account"), "--redirect", "http://localhost:34567/cb"]
+    r = subprocess.run(args, input="RECOVER\n", capture_output=True, text=True, timeout=5)
+    print(f"recover exit={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+    assert (r.returncode, r.stdout, r.stderr.strip()) == (6, "", "recover: terminal stdin required")
+    assert journal.read_bytes() == kill.read_bytes() == b"" and not list(root.glob("recover-*.json"))
+    print("recover-offline-refusal-ok")
+PY_RECOVER
+cargo nextest run --locked -p saxo-node -E 'test(recover::tests::) | test(recover_requires_interactive_sim)'
+```
+
+The fake server checks every method, paging and both snapshots. Synthetic journal tests also interrupt the process between staged rows, retry, verify evidence permissions and hashes, compare realized profit and loss, and exercise the following forward day's startup. Browser authentication, actual history coverage and broker-specific pagination require a human SIM session.
 
 ## Forward with a fake broker
 

@@ -20,19 +20,14 @@ pub enum Terminal {
 }
 #[derive(Debug)]
 pub struct FillAccumulator {
-    requested: i64,
+    totals: FillTotals,
     events: Vec<OrderFilled>,
-    units: i64,
-    weighted: i128,
 }
 impl FillAccumulator {
     pub fn new(requested: i64) -> anyhow::Result<Self> {
-        anyhow::ensure!(requested > 0, "Human: invalid requested quantity");
         Ok(Self {
-            requested,
+            totals: FillTotals::new(requested)?,
             events: Vec::new(),
-            units: 0,
-            weighted: 0,
         })
     }
     pub fn push(&mut self, fill: OrderFilled) -> anyhow::Result<()> {
@@ -62,23 +57,12 @@ impl FillAccumulator {
             .to_string()
             .parse::<i64>()?;
         let price: Milli = serde_json::from_str(&fill.last_px.to_string())?;
-        anyhow::ensure!(units > 0 && price.0 > 0, "Human: invalid fill values");
-        let total = self
-            .units
-            .checked_add(units)
-            .ok_or_else(|| anyhow::anyhow!("Human: quantity overflow"))?;
-        anyhow::ensure!(total <= self.requested, "Human: overfill");
-        let value = i128::from(units)
-            .checked_mul(i128::from(price.0))
-            .and_then(|v| self.weighted.checked_add(v))
-            .ok_or_else(|| anyhow::anyhow!("Human: price overflow"))?;
-        self.units = total;
-        self.weighted = value;
+        self.totals.add(units, price)?;
         self.events.push(fill);
         Ok(())
     }
     pub fn filled_units(&self) -> i64 {
-        self.units
+        self.totals.units
     }
     pub fn finish(
         self,
@@ -86,25 +70,13 @@ impl FillAccumulator {
         context: FillContext,
         terminal: Terminal,
     ) -> anyhow::Result<()> {
-        let mut row = context.intent;
-        anyhow::ensure!(
-            matches!(
-                context.action,
-                Action::Entry | Action::Exit | Action::StopExit
-            ),
-            "invalid fill action"
-        );
         let last = self
             .events
             .last()
             .ok_or_else(|| anyhow::anyhow!("Human: missing fills"))?;
         anyhow::ensure!(
-            row.idem_key == last.client_order_id.to_string(),
+            context.intent.idem_key == last.client_order_id.to_string(),
             "Human: fill key mismatch"
-        );
-        anyhow::ensure!(
-            terminal != Terminal::Filled || self.units == self.requested,
-            "Human: incomplete filled order"
         );
         let side = match last.order_side {
             OrderSide::Buy => Side::Buy,
@@ -113,8 +85,6 @@ impl FillAccumulator {
         let timestamp =
             OffsetDateTime::from_unix_timestamp_nanos(i128::from(last.ts_event.as_u64()))?
                 .format(&Rfc3339)?;
-        let average =
-            i64::try_from((self.weighted + i128::from(self.units / 2)) / i128::from(self.units))?;
         // shortcut: hashes the Nautilus fill event, upgrade to the raw Saxo activity bytes when the adapter exposes them
         let evidence: Vec<_> = self
             .events
@@ -137,6 +107,82 @@ impl FillAccumulator {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let row = self.totals.row(
+            context,
+            terminal,
+            side,
+            last.venue_order_id.to_string(),
+            timestamp,
+            digest,
+        )?;
+        journal
+            .append(&row)
+            .map_err(|e| anyhow::anyhow!("journal: {e}"))
+    }
+}
+
+/// Shared accounting for validated execution events and broker audit fills.
+#[derive(Debug)]
+pub struct FillTotals {
+    requested: i64,
+    units: i64,
+    weighted: i128,
+}
+
+impl FillTotals {
+    pub fn new(requested: i64) -> anyhow::Result<Self> {
+        anyhow::ensure!(requested > 0, "Human: invalid requested quantity");
+        Ok(Self {
+            requested,
+            units: 0,
+            weighted: 0,
+        })
+    }
+
+    pub fn add(&mut self, units: i64, price: Milli) -> anyhow::Result<()> {
+        anyhow::ensure!(units > 0 && price.0 > 0, "Human: invalid fill values");
+        let total = self
+            .units
+            .checked_add(units)
+            .ok_or_else(|| anyhow::anyhow!("Human: quantity overflow"))?;
+        anyhow::ensure!(total <= self.requested, "Human: overfill");
+        let value = i128::from(units)
+            .checked_mul(i128::from(price.0))
+            .and_then(|v| self.weighted.checked_add(v))
+            .ok_or_else(|| anyhow::anyhow!("Human: price overflow"))?;
+        self.units = total;
+        self.weighted = value;
+        Ok(())
+    }
+
+    pub fn average(&self) -> anyhow::Result<Milli> {
+        anyhow::ensure!(self.units > 0, "missing fill");
+        Ok(Milli(i64::try_from(
+            (self.weighted + i128::from(self.units / 2)) / i128::from(self.units),
+        )?))
+    }
+
+    pub fn row(
+        self,
+        context: FillContext,
+        terminal: Terminal,
+        side: Side,
+        order_id: String,
+        timestamp: String,
+        digest: String,
+    ) -> anyhow::Result<Row> {
+        let mut row = context.intent;
+        anyhow::ensure!(
+            matches!(
+                context.action,
+                Action::Entry | Action::Exit | Action::StopExit | Action::ManualClose
+            ),
+            "invalid fill action"
+        );
+        anyhow::ensure!(
+            self.units > 0 && (terminal != Terminal::Filled || self.units == self.requested),
+            "Human: missing or incomplete fills"
+        );
         row.action = context.action;
         row.status = if self.units == self.requested {
             Status::Filled
@@ -152,10 +198,10 @@ impl FillAccumulator {
         }
         row.side = Some(side);
         row.units = Some(self.units);
-        row.order_id = Some(last.venue_order_id.to_string());
+        row.order_id = Some(order_id);
         row.fill_time = Some(timestamp.clone());
         row.recorded_at = timestamp;
-        row.fill_price = Some(Milli(average));
+        row.fill_price = Some(self.average()?);
         row.source_sha256 = Some(digest);
         row.cost_status = Some(CostStatus::Pending);
         row.equity_before_jpy = context.equity_before_milli.map(Milli);
@@ -188,8 +234,6 @@ impl FillAccumulator {
                     .ok_or_else(|| anyhow::anyhow!("Human: pnl overflow"))?,
             )?));
         }
-        journal
-            .append(&row)
-            .map_err(|e| anyhow::anyhow!("journal: {e}"))
+        Ok(row)
     }
 }
