@@ -225,6 +225,7 @@ price_increment_milli = 1
 utc_offset_seconds = {offset}
 base_capital_milli = 220000000
 halt_threshold_milli = 100000
+daily_loss_limit_ppm = 625000
 event_dates = ["{date}"]
 expires = "{date}"
 
@@ -320,6 +321,7 @@ fn fake_login(args: &Args, login: TokenManager) -> Outcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Day,
+    DailyLoss,
     Stop,
     RestartStop,
     RestartRequested,
@@ -327,7 +329,7 @@ enum Scenario {
 }
 
 fn scenario(case: Scenario, sample: bool) {
-    let stop_only = case != Scenario::Day;
+    let stop_only = !matches!(case, Scenario::Day | Scenario::DailyLoss);
     let restart_open = matches!(case, Scenario::RestartStop | Scenario::RestartRequested);
     let _serial = SERIAL
         .lock()
@@ -354,11 +356,14 @@ fn scenario(case: Scenario, sample: bool) {
         if case == Scenario::FrozenQuote {
             exchange.lock().expect("exchange").frozen_quote_time = Some(start);
         }
-        fs::write(
-            &path,
-            plan_text(start, stop_only, if restart_open { 34 } else { 8 }),
-        )
-        .expect("write plan");
+        let mut text = plan_text(start, stop_only, if restart_open { 34 } else { 8 });
+        if case == Scenario::DailyLoss {
+            text = text.replace(
+                "daily_loss_limit_ppm = 625000",
+                "daily_loss_limit_ppm = 251",
+            );
+        }
+        fs::write(&path, text).expect("write plan");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("permissions");
         let plan = Plan::read(&path, OffsetDateTime::now_utc()).expect("read plan");
         let mut args = Args {
@@ -451,7 +456,21 @@ fn scenario(case: Scenario, sample: bool) {
             println!("frozen server quote: missed late, broker writes=0");
             return;
         }
-        let expected = if stop_only {
+        let expected = if case == Scenario::DailyLoss {
+            assert_eq!(
+                rows.last().expect("skip").reason.as_deref(),
+                Some("daily_loss")
+            );
+            vec![
+                ("A", Action::Declare, Status::Scheduled),
+                ("B", Action::Declare, Status::Scheduled),
+                ("A", Action::Declare, Status::Scheduled),
+                ("A", Action::Entry, Status::Filled),
+                ("A", Action::Declare, Status::Scheduled),
+                ("A", Action::Exit, Status::Filled),
+                ("B", Action::Entry, Status::Skipped),
+            ]
+        } else if stop_only {
             vec![
                 ("B", Action::Declare, Status::Scheduled),
                 ("B", Action::Declare, Status::Scheduled),
@@ -489,7 +508,9 @@ fn scenario(case: Scenario, sample: bool) {
         let before = {
             let exchange = exchange.lock().expect("exchange");
             let actual = commands(&exchange);
-            let expected = if stop_only {
+            let expected = if case == Scenario::DailyLoss {
+                "POST POST"
+            } else if stop_only {
                 "POST PATCH"
             } else {
                 "POST POST POST PATCH DELETE POST"
@@ -546,6 +567,14 @@ fn forward_frozen_server_quote_misses_entry_without_orders() {
 #[test]
 fn forward_two_legs_and_restart() {
     scenario(Scenario::Day, false);
+}
+
+#[test]
+fn forward_daily_loss_skips_second_leg_and_finishes_flat() {
+    check_diagnostic(
+        || scenario(Scenario::DailyLoss, false),
+        "daily loss limit 0.0251% reached",
+    );
 }
 
 #[test]
@@ -1061,8 +1090,12 @@ fn order_path_partial_entry_human() {
 }
 
 fn check_alert(fault: Fault, needle: &str) {
+    check_diagnostic(|| fault_case(fault), needle);
+}
+
+fn check_diagnostic(run: impl FnOnce(), needle: &str) {
     if std::env::var_os("MIKIRI_ALERT_CHILD").is_some() {
-        fault_case(fault);
+        run();
         return;
     }
     let child = std::process::Command::new(std::env::current_exe().expect("binary"))

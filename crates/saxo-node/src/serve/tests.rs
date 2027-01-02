@@ -357,6 +357,37 @@ fn unresolved_intent_blocks_prepare_before_login() {
 }
 
 #[tokio::test]
+async fn daily_loss_skip_is_a_resolved_day() {
+    use forward::journal::{Environment, Journal, Status};
+
+    let root = tempfile::tempdir().expect("temp");
+    let (mut parent, args) = fixture(root.path(), "exit 0");
+    let plan = &parent.checked;
+    let journal = Journal::new(
+        root.path().join("journal"),
+        Environment::Sim,
+        plan,
+        HashSet::new(),
+    );
+    let mut row =
+        saxo_node::forward_state::entry_intent(plan, &plan.legs[0], OPEN).expect("intent");
+    let _permit = journal.begin(row.clone()).expect("reserve");
+    row.status = Status::Skipped;
+    row.reason = Some("daily_loss".into());
+    row.side = None;
+    row.declared_at = None;
+    journal.append(&row).expect("skip");
+    parent.schedule.dates.truncate(1);
+    let (_tx, mut rx) = channel();
+    let mut signals = Signals::new().expect("signals");
+    parent
+        .days(&args, &mut rx, &mut signals, || OPEN)
+        .await
+        .expect("flat day");
+    assert!(root.path().join("calls").exists());
+}
+
+#[tokio::test]
 async fn unresolved_after_success_or_missed_day_requires_human() {
     for missed in [false, true] {
         let root = tempfile::tempdir().expect("temp");

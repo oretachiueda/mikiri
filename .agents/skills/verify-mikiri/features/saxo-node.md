@@ -43,6 +43,8 @@ PY
 
 ## Forward offline refusals
 
+Both `forward` and `serve` require the top-level plan field `daily_loss_limit_ppm`, an integer from 1 through 999999. Opening equity includes closes filled before the plan-local day. At entry, the engine compares the loss including positions marked at bid with this share of opening equity. Equality blocks. A skipped entry with reason `daily_loss` blocks further entries through local midnight, including after a restart. Exits and cancellations continue. The cumulative halt takes precedence.
+
 Run this from the repository root after building the default binary. The recipe uses temporary files and leaves the credential paths absent so the CLI cannot authenticate.
 
 ```bash
@@ -77,6 +79,9 @@ with tempfile.TemporaryDirectory(prefix="saxo-forward-offline-") as d:
     plan.chmod(0o644)
     refuse("plan mode 644", sim, 2, "plan permissions must be 600")
     plan.chmod(0o600)
+    plan.write_text(synthetic.replace("daily_loss_limit_ppm = 625000\n", ""))
+    refuse("missing daily limit", sim, 2, "missing field `daily_loss_limit_ppm`")
+    assert not journal.exists()
     plan.write_text(synthetic.replace('expires = "2099-01-01"', 'expires = "1969-01-01"'))
     refuse("expired plan", sim, 2, "expired plan")
     plan.write_text(synthetic)
@@ -167,6 +172,8 @@ PY_SERVE
 ```
 
 ## Forward with a fake broker
+
+Run `cargo nextest run --locked -p forward -p saxo-node -E 'test(daily_loss)'`. In the two-leg daily loss case, expect only the first entry and exit at the fake broker, one `daily loss limit 0.0251% reached` diagnostic, and a skipped second entry. The flat day must finish successfully and replay without further writes.
 
 The CLI tests cover LIVE refusal and invalid plan or journal preflight before login. The forward strategy tests run SIM against a loopback Saxo server with a real Nautilus LiveNode. They cover the two-leg trading day, an already completed restart, a working stop restored on restart, and a broker stop fill with zero market exit orders.
 

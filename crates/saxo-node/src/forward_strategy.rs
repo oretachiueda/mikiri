@@ -694,6 +694,7 @@ impl Forward {
         let mut restored = replay(&journal, &rows, self.quote)?;
         let first = &self.plan.legs[0];
         let control = restored.input(now, &first.name, self.quote, None, &self.plan);
+        let mut daily_loss_blocked = control.daily_loss_blocked;
         if self.stop_if_killed(&journal, &restored, now)? {
             return Ok(());
         }
@@ -861,6 +862,7 @@ impl Forward {
                 input.entry_attempted = false;
             }
             input.halted |= halted;
+            input.daily_loss_blocked = daily_loss_blocked;
             anyhow::ensure!(
                 !restored.orders.iter().any(|order| {
                     order.leg == leg.name
@@ -900,6 +902,33 @@ impl Forward {
                 }
                 Action::Wait => {}
                 _ if self.dry_run => diagnostic!("forward dry-run {}: {action:?}", leg.name),
+                Action::SkippedDailyLoss => {
+                    // This local outcome neither waits on a pending cancel nor costs
+                    // another tick before checking the remaining legs for exits.
+                    let key = entry_intent(&self.plan, leg, now)?.idem_key;
+                    self.state
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("Human: strategy not prepared"))?
+                        .permits
+                        .remove(&key);
+                    Self::record_entry_outcome(
+                        &journal,
+                        &self.plan,
+                        leg,
+                        now,
+                        Status::Skipped,
+                        "daily_loss",
+                    )?;
+                    if !daily_loss_blocked {
+                        let ppm = self.plan.daily_loss_limit_ppm;
+                        diagnostic!(
+                            "forward: daily loss limit {}.{:04}% reached, no new entries today",
+                            ppm / 10_000,
+                            ppm % 10_000
+                        );
+                        daily_loss_blocked = true;
+                    }
+                }
                 _ => {
                     let leg_name = leg.name.clone();
                     let position = restored.positions.iter().find(|p| p.leg == leg_name);

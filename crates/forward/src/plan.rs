@@ -14,6 +14,7 @@ struct RawPlan {
     pub sizing: Sizing,
     pub base_capital_milli: i64,
     pub halt_threshold_milli: i64,
+    pub daily_loss_limit_ppm: i64,
     pub event_dates: Vec<String>,
     pub expires: String,
 }
@@ -106,6 +107,7 @@ pub struct Plan {
     pub sizing: Sizing,
     pub base_capital_milli: i64,
     pub halt_threshold_milli: i64,
+    pub daily_loss_limit_ppm: i64,
     pub event_dates: Vec<Date>,
     pub expires: Date,
 }
@@ -143,6 +145,9 @@ impl Plan {
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(|e| e.to_string())?;
         let raw: RawPlan = toml::from_str(&text).map_err(|e| e.to_string())?;
+        if !(1..1_000_000).contains(&raw.daily_loss_limit_ppm) {
+            return Err("daily_loss_limit_ppm must be between 1 and 999999".into());
+        }
         let utc_offset =
             UtcOffset::from_whole_seconds(raw.utc_offset_seconds).map_err(|e| e.to_string())?;
         let expires = date(&raw.expires)?;
@@ -231,6 +236,7 @@ impl Plan {
             sizing: raw.sizing,
             base_capital_milli: raw.base_capital_milli,
             halt_threshold_milli: raw.halt_threshold_milli,
+            daily_loss_limit_ppm: raw.daily_loss_limit_ppm,
             event_dates,
             expires,
         })
@@ -247,6 +253,7 @@ price_increment_milli = 5
 utc_offset_seconds = 3600
 base_capital_milli = 1000000
 halt_threshold_milli = 100
+daily_loss_limit_ppm = 625000
 expires = "2099-01-01"
 event_dates = ["2098-01-01"]
 [blackout]
@@ -287,6 +294,28 @@ cancel = 1
     #[test]
     fn accepts_valid() {
         assert!(read(VALID, 0o600).is_ok());
+    }
+    #[test]
+    fn daily_loss_limit_is_required() {
+        let old = VALID.replace("daily_loss_limit_ppm = 625000\n", "");
+        let err = read(&old, 0o600).expect_err("missing limit");
+        assert!(
+            err.contains("missing field `daily_loss_limit_ppm`"),
+            "{err}"
+        );
+    }
+    #[test]
+    fn daily_loss_limit_requires_integer_ppm_in_range() {
+        for value in ["0", "-1", "1000000", "1000001", "1.5"] {
+            let err = read(&VALID.replace("625000", value), 0o600).expect_err(value);
+            assert!(
+                err.contains("daily_loss_limit_ppm") && !err.contains("unknown field"),
+                "{err}"
+            );
+        }
+        for value in ["1", "999999"] {
+            read(&VALID.replace("625000", value), 0o600).expect(value);
+        }
     }
     #[test]
     fn rejects_invalid_with_expected_errors() {
