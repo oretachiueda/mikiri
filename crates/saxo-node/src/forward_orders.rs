@@ -197,6 +197,7 @@ price_increment_milli=5
 utc_offset_seconds=3600
 base_capital_milli=1000000
 halt_threshold_milli=100
+daily_loss_limit_ppm = 625000
 expires="2099-01-01"
 event_dates=["2098-01-01"]
 [blackout]

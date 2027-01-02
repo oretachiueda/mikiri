@@ -21,6 +21,8 @@ pub struct Replay {
     pub needs_broker_stop: Vec<String>,
     env: Environment,
     attempted: HashSet<(String, Date)>,
+    closing_fills: Vec<(Date, i64)>,
+    daily_loss_dates: HashSet<Date>,
 }
 impl Replay {
     pub fn empty(env: Environment) -> Self {
@@ -35,6 +37,8 @@ impl Replay {
             needs_broker_stop: Vec::new(),
             env,
             attempted: HashSet::new(),
+            closing_fills: Vec::new(),
+            daily_loss_dates: HashSet::new(),
         }
     }
     pub fn input<'a>(
@@ -53,6 +57,14 @@ impl Replay {
             quote,
             positions: &self.positions,
             realized_milli: self.realized_milli,
+            opening_equity_milli: self
+                .closing_fills
+                .iter()
+                .filter(|(day, _)| *day < date)
+                .try_fold(i128::from(plan.base_capital_milli), |sum, &(_, pnl)| {
+                    sum.checked_add(i128::from(pnl))
+                }),
+            daily_loss_blocked: self.daily_loss_dates.contains(&date),
             halted: self.halted,
             kill: self.killed,
             orders: &self.orders,
@@ -82,18 +94,7 @@ fn replay(
             replacements.insert(&r.idem_key, i);
         }
     }
-    let mut output = Replay {
-        orders: Vec::new(),
-        cancellations: Vec::new(),
-        positions: Vec::new(),
-        realized_milli: 0,
-        halted: false,
-        killed: false,
-        used_keys: HashSet::new(),
-        needs_broker_stop: Vec::new(),
-        env,
-        attempted: HashSet::new(),
-    };
+    let mut output = Replay::empty(env);
     let mut holdings: HashMap<(String, Date), Holding> = HashMap::new();
     for original in rows {
         if original.correction_of.is_some() {
@@ -110,6 +111,9 @@ fn replay(
         output.used_keys.insert(r.idem_key.clone());
         if matches!(r.action, Action::Entry) {
             output.attempted.insert((r.leg.clone(), date));
+            if r.status == Status::Skipped && r.reason.as_deref() == Some("daily_loss") {
+                output.daily_loss_dates.insert(date);
+            }
         }
         match r.action {
             Action::Halt => output.halted = true,
@@ -222,9 +226,17 @@ fn replay(
                 return Err("unmatched or excess close".into());
             }
             holding.units = holding.units.checked_add(signed).ok_or("units overflow")?;
+            let pnl = r.realized_pnl_jpy_ex_swap.ok_or("missing realized pnl")?.0;
+            // Late closes belong to the local fill day, even when the event was yesterday.
+            let filled =
+                OffsetDateTime::parse(r.fill_time.as_deref().ok_or("missing fill time")?, &Rfc3339)
+                    .map_err(|_| "invalid fill time")?
+                    .checked_to_offset(plan.utc_offset)
+                    .ok_or("Human: fill date overflow")?;
+            output.closing_fills.push((filled.date(), pnl));
             output.realized_milli = output
                 .realized_milli
-                .checked_add(r.realized_pnl_jpy_ex_swap.ok_or("missing realized pnl")?.0)
+                .checked_add(pnl)
                 .ok_or("pnl overflow")?;
         }
     }
@@ -262,6 +274,7 @@ impl Journal<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod daily_loss;
     use super::*;
     use crate::{
         decide::{self, Action as Decision},

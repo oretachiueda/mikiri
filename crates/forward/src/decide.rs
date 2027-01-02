@@ -84,6 +84,8 @@ pub struct Input<'a> {
     pub quote: Option<Quote>,
     pub positions: &'a [Position],
     pub realized_milli: i64,
+    pub opening_equity_milli: Option<i128>,
+    pub daily_loss_blocked: bool,
     pub halted: bool,
     pub kill: bool,
     pub orders: &'a [Order],
@@ -116,6 +118,7 @@ pub enum Action {
     MissedLate,
     SkippedSpread,
     SkippedSize,
+    SkippedDailyLoss,
     Halted,
     Submit {
         key: String,
@@ -492,6 +495,21 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
     if capital <= i128::from(plan.halt_threshold_milli) {
         return Action::Halted;
     }
+    let Some(opening) = input.opening_equity_milli.filter(|v| *v > 0) else {
+        return Action::Human;
+    };
+    let Some(loss) = opening
+        .checked_sub(capital)
+        .and_then(|v| v.checked_mul(1_000_000))
+    else {
+        return Action::Human;
+    };
+    let Some(limit) = opening.checked_mul(i128::from(plan.daily_loss_limit_ppm)) else {
+        return Action::Human;
+    };
+    if input.daily_loss_blocked || (input.positions.is_empty() && loss >= limit) {
+        return Action::SkippedDailyLoss;
+    }
     let Some(q) = input.quote else {
         return Action::Wait;
     };
@@ -504,6 +522,10 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
     }
     if q.bid_milli <= 0 || q.ask_milli < q.bid_milli {
         return Action::Human;
+    }
+    // Do not latch an open position's stale or startup fallback mark.
+    if loss >= limit {
+        return Action::SkippedDailyLoss;
     }
     if q.ask_milli - q.bid_milli > leg.max_spread_milli {
         return Action::SkippedSpread;
@@ -605,6 +627,8 @@ mod tests {
             quote: Some(quote(now, 1000, 1005)),
             positions: &[],
             realized_milli: 0,
+            opening_equity_milli: Some(1_000_000),
+            daily_loss_blocked: false,
             halted: false,
             kill: false,
             orders: &[],
@@ -748,6 +772,35 @@ mod tests {
         assert!(matches!(next(&plan, &i), Action::Submit { units: 30, .. }));
         i.quote = Some(quote(now, 999_999, 1_000_000));
         assert_eq!(next(&plan, &i), Action::SkippedSize);
+    }
+    #[test]
+    fn daily_loss_overflow_requires_human() {
+        let (plan, now) = setup();
+        let mut i = input(now);
+        i.opening_equity_milli = Some(i128::MAX);
+        assert_eq!(next(&plan, &i), Action::Human);
+        i.opening_equity_milli = Some(1_000_000);
+        let positions = [Position {
+            leg: "B".into(),
+            event_date: now.date(),
+            units: i64::MAX / 4,
+            entry_milli: 1,
+            bid_milli: i64::MAX,
+        }];
+        i.positions = &positions;
+        assert_eq!(next(&plan, &i), Action::Human);
+    }
+    #[test]
+    fn daily_loss_never_supersedes_cumulative_halt() {
+        let (plan, now) = setup();
+        let mut i = input(now);
+        i.daily_loss_blocked = true;
+        assert_eq!(next(&plan, &i), Action::SkippedDailyLoss);
+        i.realized_milli = plan.halt_threshold_milli - plan.base_capital_milli;
+        assert_eq!(next(&plan, &i), Action::Halted);
+        i.realized_milli = 0;
+        i.halted = true;
+        assert_eq!(next(&plan, &i), Action::Halted);
     }
     #[test]
     fn test_size_limits_low_equity() {
@@ -1006,6 +1059,8 @@ mod stop_tests {
             quote: Some(quote(now, 1001, 1005)),
             positions: &[],
             realized_milli: 0,
+            opening_equity_milli: Some(1_000_000),
+            daily_loss_blocked: false,
             halted: false,
             kill: false,
             orders: &[],
@@ -1055,6 +1110,47 @@ mod stop_tests {
             state,
             filled_units: filled,
         }
+    }
+    #[test]
+    fn daily_loss_preserves_stop_moves_cancels_and_scheduled_exit() {
+        let (plan, now) = setup();
+        let mut i = input(now);
+        i.daily_loss_blocked = true;
+        assert_eq!(next(&plan, &i), Action::SkippedDailyLoss);
+        let orders = [order(now, Kind::Entry, OrderState::Working, 0)];
+        i.now = now + Duration::minutes(6);
+        i.orders = &orders;
+        assert!(matches!(next(&plan, &i), Action::Cancel { .. }));
+        i.orders = &[];
+        let positions = [position(now, -100)];
+        i.positions = &positions;
+        let mut st = stop(now);
+        st.trigger_milli = 1040;
+        st.move_state = MoveState::NotAttempted;
+        i.stop = Some(&st);
+        assert!(matches!(
+            next(&plan, &i),
+            Action::MoveStop {
+                trigger_milli: 1020,
+                ..
+            }
+        ));
+        i.now = now + Duration::hours(1);
+        assert!(matches!(next(&plan, &i), Action::CancelStop { .. }));
+        let closed = StopSnapshot {
+            state: OrderState::Done,
+            ..st.clone()
+        };
+        i.stop = Some(&closed);
+        assert!(matches!(
+            next(&plan, &i),
+            Action::Submit {
+                kind: Kind::Exit,
+                units: 100,
+                exit_late: false,
+                ..
+            }
+        ));
     }
     #[test]
     fn test_t1_entry_window_and_stop_price() {
@@ -1528,6 +1624,8 @@ mod properties {
             quote: Some(quote(now, 1000, 1005)),
             positions,
             realized_milli: 0,
+            opening_equity_milli: Some(1_000_000),
+            daily_loss_blocked: false,
             halted: false,
             kill: false,
             orders,
