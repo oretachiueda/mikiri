@@ -627,17 +627,60 @@ fn review_history_requires_every_recorded_fill_including_its_time() {
     }
 }
 
-#[test]
-fn review_empty_history_after_dispatch_refuses() {
-    let c = Case::new();
-    let mut marker = c.row(0, Action::Declare);
-    c.add(marker.clone());
+fn dispatched_entry(c: &Case) -> Row {
+    let mut entry = c.row(0, Action::Declare);
+    entry.reason = Some("reserved".into());
+    entry.units = None;
+    c.add(entry.clone());
+    let mut marker = entry.clone();
+    marker.units = Some(1000);
     marker.correction_of = Some(ENTRY.into());
     marker.reason = Some("entry_dispatch".into());
     c.add(marker);
+    entry
+}
+
+#[test]
+fn empty_history_after_blocked_dispatch_allows_resume() {
+    for reason in ["not_sent", "rejected"] {
+        let c = Case::new();
+        let mut entry = dispatched_entry(&c);
+        entry.action = Action::Entry;
+        entry.side = None;
+        entry.status = Status::Skipped;
+        entry.reason = Some(reason.into());
+        c.add(entry);
+        c.add(c.row(0, Action::Kill));
+        c.apply(vec![]).expect("definitive entry outcome");
+        let rows = c.check(0);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4].action, Action::Resume);
+    }
+}
+
+#[test]
+fn empty_history_after_unresolved_dispatch_identifies_order_to_check() {
+    let c = Case::new();
+    dispatched_entry(&c);
+    c.add(c.row(0, Action::Kill));
+    let error = c.apply(vec![]).expect_err("unresolved dispatch");
     assert!(
-        c.apply(vec![]).is_err(),
-        "dispatch missing from empty history accepted"
+        error.to_string().contains(&format!(
+            "check SIM broker orders and fills for leg=A event_date=2098-01-01 order_reference={ENTRY}"
+        )),
+        "{error}"
+    );
+}
+
+#[test]
+fn empty_history_after_recorded_fill_refuses() {
+    let c = Case::new();
+    c.add(c.row(0, Action::Entry));
+    c.add(c.row(0, Action::Kill));
+    let error = c.apply(vec![]).expect_err("missing recorded fill");
+    assert!(
+        error.to_string().contains("recorded order missing"),
+        "{error}"
     );
 }
 

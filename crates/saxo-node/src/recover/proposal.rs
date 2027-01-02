@@ -181,15 +181,25 @@ fn classify<'a>(
     let mut verified = std::collections::HashSet::new();
     let mut recorded_manual = Vec::new();
     let interval = evidence.from..=evidence.until;
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         let time = parse_time(row.fill_time.as_deref().unwrap_or(&row.recorded_at))?;
         if !interval.contains(&time) {
             continue;
         }
-        if row.reason.as_deref() == Some("entry_dispatch") {
+        if evidence.orders.is_empty() && row.reason.as_deref() == Some("entry_dispatch") {
+            // Dispatch is recorded before the final pre-POST checks.
             ensure!(
-                !evidence.orders.is_empty(),
-                "empty broker history despite journal dispatch"
+                rows[index + 1..].iter().any(|r| {
+                    r.idem_key == row.idem_key
+                        && r.action == Action::Entry
+                        && r.correction_of.is_none()
+                        && r.status == Status::Skipped
+                        && matches!(r.reason.as_deref(), Some("not_sent" | "rejected"))
+                }),
+                "empty broker history after dispatch: check SIM broker orders and fills for leg={} event_date={} order_reference={}",
+                row.leg,
+                row.tokyo_date,
+                row.idem_key
             );
         }
         let Some(id) = &row.order_id else { continue };
