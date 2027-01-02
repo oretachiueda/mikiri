@@ -1,4 +1,4 @@
-use time::{Date, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime};
 
 use crate::{
     journal::Environment,
@@ -41,11 +41,18 @@ pub struct Position {
     pub entry_milli: i64,
     pub bid_milli: i64,
 }
+
+const MAX_ENTRY_QUOTE_AGE: Duration = Duration::seconds(5);
+const MAX_ENTRY_QUOTE_LEAD: Duration = Duration::seconds(2);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Quote {
     pub bid_milli: i64,
     pub ask_milli: i64,
+    pub ts_event: OffsetDateTime,
+    pub ts_init: OffsetDateTime,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveState {
     NotAttempted,
@@ -476,6 +483,13 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
     let Some(q) = input.quote else {
         return Action::Wait;
     };
+    let age = -MAX_ENTRY_QUOTE_LEAD..=MAX_ENTRY_QUOTE_AGE;
+    if q.ts_event < now.replace_time(leg.entry.start)
+        || !age.contains(&(now - q.ts_event))
+        || !age.contains(&(now - q.ts_init))
+    {
+        return Action::Wait;
+    }
     if q.bid_milli <= 0 || q.ask_milli < q.bid_milli {
         return Action::Human;
     }
@@ -546,6 +560,16 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
 }
 
 #[cfg(test)]
+fn quote(now: OffsetDateTime, bid_milli: i64, ask_milli: i64) -> Quote {
+    Quote {
+        bid_milli,
+        ask_milli,
+        ts_event: now,
+        ts_init: now,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::tests::{VALID, read};
@@ -566,10 +590,7 @@ mod tests {
             now,
             env: Environment::Sim,
             leg: "A",
-            quote: Some(Quote {
-                bid_milli: 1000,
-                ask_milli: 1005,
-            }),
+            quote: Some(quote(now, 1000, 1005)),
             positions: &[],
             realized_milli: 0,
             halted: false,
@@ -624,24 +645,82 @@ mod tests {
         assert_eq!(next(&plan, &i), Action::MissedLate);
     }
     #[test]
+    fn only_the_first_in_window_quote_decides_entry() {
+        let (plan, now) = setup();
+        let start = now.replace_time(plan.legs[0].entry.start);
+        for (before, after) in [(1010, 1005), (1005, 1010)] {
+            let mut i = input(start.to_offset(UtcOffset::UTC));
+            let mut cached = quote(start, 1000, before);
+            cached.ts_event -= Duration::NANOSECOND;
+            i.quote = Some(cached);
+            assert_eq!(next(&plan, &i), Action::Wait);
+
+            i.quote = Some(quote(start, 1000, after));
+            let action = next(&plan, &i);
+            if after == 1005 {
+                assert!(matches!(
+                    action,
+                    Action::Submit {
+                        kind: Kind::Entry,
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(action, Action::SkippedSpread);
+            }
+            i.entry_attempted = true;
+            i.now += Duration::SECOND;
+            i.quote = Some(quote(i.now, 1000, 1005));
+            assert_eq!(next(&plan, &i), Action::Wait);
+        }
+    }
+    #[test]
+    fn both_quote_clocks_have_inclusive_entry_limits() {
+        let (plan, now) = setup();
+        let entry = next(&plan, &input(now));
+        assert!(matches!(
+            entry,
+            Action::Submit {
+                kind: Kind::Entry,
+                ..
+            }
+        ));
+        for (delta, expected) in [
+            (-Duration::seconds(5), &entry),
+            (Duration::seconds(2), &entry),
+            (-Duration::seconds(5) - Duration::NANOSECOND, &Action::Wait),
+            (Duration::seconds(2) + Duration::NANOSECOND, &Action::Wait),
+        ] {
+            for (event, init) in [(now + delta, now), (now, now + delta)] {
+                let mut i = input(now);
+                i.quote = Some(Quote {
+                    ts_event: event,
+                    ts_init: init,
+                    ..quote(now, 1000, 1005)
+                });
+                assert_eq!(&next(&plan, &i), expected, "{event} / {init}");
+            }
+        }
+    }
+    #[test]
+    fn quote_outage_waits_until_entry_window_closes() {
+        let (plan, now) = setup();
+        let mut i = input(now);
+        i.now += Duration::seconds(6);
+        assert_eq!(next(&plan, &i), Action::Wait);
+        i.now = now.replace_time(plan.legs[0].entry.end);
+        assert_eq!(next(&plan, &i), Action::MissedLate);
+    }
+    #[test]
     fn test_spread_guard() {
         let (plan, now) = setup();
         let mut i = input(now);
-        i.quote = Some(Quote {
-            bid_milli: 1000,
-            ask_milli: 1009,
-        });
+        i.quote = Some(quote(now, 1000, 1009));
         assert!(matches!(next(&plan, &i), Action::Submit { .. }));
-        i.quote = Some(Quote {
-            bid_milli: 1000,
-            ask_milli: 1010,
-        });
+        i.quote = Some(quote(now, 1000, 1010));
         assert_eq!(next(&plan, &i), Action::SkippedSpread);
         i.entry_attempted = true;
-        i.quote = Some(Quote {
-            bid_milli: 1000,
-            ask_milli: 1001,
-        });
+        i.quote = Some(quote(now, 1000, 1001));
         assert_eq!(next(&plan, &i), Action::Wait);
         i.entry_attempted = false;
         i.quote = None;
@@ -652,15 +731,9 @@ mod tests {
         let (plan, now) = setup();
         let mut i = input(now);
         assert!(matches!(next(&plan, &i), Action::Submit { units: 100, .. }));
-        i.quote = Some(Quote {
-            bid_milli: 49_998,
-            ask_milli: 50_002,
-        });
+        i.quote = Some(quote(now, 49_998, 50_002));
         assert!(matches!(next(&plan, &i), Action::Submit { units: 30, .. }));
-        i.quote = Some(Quote {
-            bid_milli: 999_999,
-            ask_milli: 1_000_000,
-        });
+        i.quote = Some(quote(now, 999_999, 1_000_000));
         assert_eq!(next(&plan, &i), Action::SkippedSize);
     }
     #[test]
@@ -668,10 +741,7 @@ mod tests {
         let (plan, now) = setup();
         let mut i = input(now);
         i.realized_milli = -500_000;
-        i.quote = Some(Quote {
-            bid_milli: 49_998,
-            ask_milli: 50_002,
-        });
+        i.quote = Some(quote(now, 49_998, 50_002));
         assert!(matches!(next(&plan, &i), Action::Submit { units: 10, .. }));
         let other = [Position {
             leg: "B".into(),
@@ -888,10 +958,7 @@ mod stop_tests {
             now,
             env: Environment::Sim,
             leg: "A",
-            quote: Some(Quote {
-                bid_milli: 1001,
-                ask_milli: 1005,
-            }),
+            quote: Some(quote(now, 1001, 1005)),
             positions: &[],
             realized_milli: 0,
             halted: false,
@@ -989,7 +1056,8 @@ mod stop_tests {
         let (plan, now) = setup();
         let p = [position(now, -100)];
         let st = stop(now);
-        let mut i = input(now + Duration::hours(1));
+        let mut i = input(now);
+        i.now += Duration::hours(1); // The cached quote predates the exit.
         i.positions = &p;
         i.stop = Some(&st);
         assert!(matches!(next(&plan, &i), Action::CancelStop { .. }));
@@ -1058,15 +1126,9 @@ mod stop_tests {
     fn test_t7_spread_and_size_skips() {
         let (plan, now) = setup();
         let mut i = input(now);
-        i.quote = Some(Quote {
-            bid_milli: 1000,
-            ask_milli: 1010,
-        });
+        i.quote = Some(quote(now, 1000, 1010));
         assert_eq!(next(&plan, &i), Action::SkippedSpread);
-        i.quote = Some(Quote {
-            bid_milli: 999_999,
-            ask_milli: 1_000_000,
-        });
+        i.quote = Some(quote(now, 999_999, 1_000_000));
         assert_eq!(next(&plan, &i), Action::SkippedSize);
     }
     #[test]
@@ -1106,10 +1168,7 @@ mod stop_tests {
         let mut i = input(now);
         i.realized_milli = -400_000;
         i.positions = &p;
-        i.quote = Some(Quote {
-            bid_milli: 49_998,
-            ask_milli: 50_002,
-        });
+        i.quote = Some(quote(now, 49_998, 50_002));
         assert!(matches!(next(&plan, &i), Action::Open { units: 10, .. }));
     }
     #[test]
@@ -1405,10 +1464,7 @@ mod properties {
             now,
             env: Environment::Sim,
             leg: "A",
-            quote: Some(Quote {
-                bid_milli: 1000,
-                ask_milli: 1005,
-            }),
+            quote: Some(quote(now, 1000, 1005)),
             positions,
             realized_milli: 0,
             halted: false,
@@ -1420,6 +1476,31 @@ mod properties {
         }
     }
     proptest! {
+        #[test]
+        fn unusable_quotes_never_decide_entry(
+            elapsed in 0_i64..12,
+            event_delta in -12_000_i64..12_000,
+            init_delta in -12_000_i64..12_000,
+            bid in 1_i64..1_000_000,
+            spread in 0_i64..20,
+            with_stop in any::<bool>(),
+        ) {
+            let (mut plan, date) = setup();
+            let start = date.replace_time(plan.legs[0].entry.start);
+            let now = start + Duration::seconds(elapsed);
+            let ts_event = now + Duration::milliseconds(event_delta);
+            prop_assume!(ts_event < start || !(-5000..=2000).contains(&event_delta)
+                || !(-5000..=2000).contains(&init_delta));
+            plan.legs[0].stop.enabled = with_stop;
+            let mut i = input(now, &[], &[], None);
+            i.quote = Some(Quote {
+                bid_milli: bid,
+                ask_milli: bid + spread,
+                ts_event,
+                ts_init: now + Duration::milliseconds(init_delta),
+            });
+            prop_assert_eq!(next(&plan, &i), Action::Wait);
+        }
         #[test]
         fn daily_limits_hold_after_repeated_actions(fills in proptest::collection::vec(1_i64..30, 1..12)) {
             let (plan, now) = setup(); let mut orders = Vec::new(); let mut remaining = 100_i64; let mut sold = 0;
@@ -1445,7 +1526,7 @@ mod properties {
         #[test]
         fn entry_size_is_capped_across_restart(ask in 10_i64..200_000, capital_loss in 0_i64..900_000) {
             let (plan,now)=setup(); let mut orders=Vec::new();
-            for _ in 0..4 { let mut i=input(now,&orders,&[],None); i.quote=Some(Quote{bid_milli:ask-1,ask_milli:ask}); i.realized_milli = -capital_loss;
+            for _ in 0..4 { let mut i=input(now,&orders,&[],None); i.quote=Some(quote(now, ask - 1, ask)); i.realized_milli = -capital_loss;
                 if let Action::Open{key,units,..}=next(&plan,&i) { prop_assert!(units<=plan.sizing.unit_cap && units<=plan.sizing.absolute_cap); orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Entry,state:OrderState::Done,filled_units:units}); } }
             prop_assert!(orders.len()<=1);
         }
