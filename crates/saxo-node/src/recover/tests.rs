@@ -252,8 +252,8 @@ async fn manual_close_pages_redact_evidence_and_preserve_exact_pnl() {
     second["ExecutionPrice"] = json!(101.235);
     let server = Server {
         history: vec![
-            json!({"Data":[second],"__count":2,"__nextPoll":"future"}),
-            json!({"Data":[activity(20,"","FinalFill",300)],"__count":2,"__next":"/cs/v1/audit/orderactivities?$skip=1"}),
+            json!({"Data":[recorded_entry(),second],"__count":3,"__nextPoll":"future"}),
+            json!({"Data":[activity(20,"","FinalFill",300)],"__count":3,"__next":"/cs/v1/audit/orderactivities?$skip=1"}),
         ],
         ..Default::default()
     };
@@ -273,7 +273,9 @@ async fn stop_fill_completes_pending_cancel_and_following_forward_day_starts() {
     let mut cancel = activity(20, STOP, "Cancelled", 1000);
     cancel["SubStatus"] = json!("Requested");
     let server = Server {
-        history: vec![json!({"__count":2,"Data":[cancel,activity(20,STOP,"FinalFill",1000)]})],
+        history: vec![
+            json!({"__count":3,"Data":[recorded_entry(),cancel,activity(20,STOP,"FinalFill",1000)]}),
+        ],
         ..Default::default()
     };
     run_server(&c, server).await.expect("recover");
@@ -316,6 +318,7 @@ fn unresolved_exit_and_partial_then_canceled_use_forward_accounting() {
             data.push(canceled);
             data.push(activity(22, "", "FinalFill", 1000 - n));
         }
+        data.push(recorded_entry());
         c.apply(data).expect("recover exit");
         let rows = c.check(1_234_000);
         assert_eq!(rows[2].action, Action::Exit);
@@ -361,7 +364,7 @@ fn missing_and_zero_fill_declarations_use_terminal_outcomes() {
     let c = Case::new();
     c.add(c.row(0, Action::Entry));
     c.exit(EXIT, false);
-    c.apply(vec![activity(22, "", "FinalFill", 1000)])
+    c.apply(vec![recorded_entry(), activity(22, "", "FinalFill", 1000)])
         .expect("missing exit");
     assert_eq!(
         c.check(1_234_000)[2].reason.as_deref(),
@@ -378,11 +381,12 @@ fn dispatch_age_confirmation_and_coverage_are_mandatory() {
     marker.reason = Some("entry_dispatch".into());
     marker.recorded_at = "2098-01-02T10:50:01Z".into();
     c.add(marker);
-    assert!(c.apply(vec![]).is_err());
+    let unrelated = activity(20, "", "Expired", 1000);
+    assert!(c.apply(vec![unrelated.clone()]).is_err());
     let work = c.work();
     let before = c.bytes();
-    let mut evidence =
-        broker::synthetic(&work, vec![], NOW + time::Duration::seconds(1)).expect("evidence");
+    let mut evidence = broker::synthetic(&work, vec![unrelated], NOW + time::Duration::seconds(1))
+        .expect("evidence");
     assert!(work.apply(&evidence, |_| bail!("declined")).is_err());
     assert_eq!(before, c.bytes());
     evidence.from = NOW;
@@ -400,13 +404,14 @@ fn refuses_partial_wrong_side_early_extra_and_ambiguous_manual_fills() {
     wrong["BuySell"] = json!("Buy");
     let mut early = close.clone();
     early["ActivityTime"] = json!("2098-01-01T11:59:59Z");
-    for data in [
+    for mut data in [
         vec![activity(20, "", "FinalFill", 999)],
         vec![close.clone(), activity(21, "", "FinalFill", 1)],
         vec![wrong],
         vec![early],
         vec![activity(20, STOP, "FinalFill", 1000)],
     ] {
+        data.push(recorded_entry());
         assert!(c.apply(data).is_err());
     }
     c.add(c.row(1, Action::Entry));
@@ -429,7 +434,7 @@ fn halt_file_loss_threshold_and_halted_replay_cannot_be_cleared() {
     c.add(c.row(0, Action::Kill));
     let mut loss = activity(20, "", "FinalFill", 1000);
     loss["ExecutionPrice"] = json!(99.999);
-    assert!(c.apply(vec![loss]).is_err());
+    assert!(c.apply(vec![recorded_entry(), loss]).is_err());
 }
 
 #[tokio::test]
@@ -595,4 +600,256 @@ fn confirmation_requires_exact_word_and_a_complete_line() {
         assert!(confirmation(text.as_bytes()).is_err());
     }
     assert!(confirmation("RECOVER\n".as_bytes()).is_ok());
+}
+
+fn recorded_entry() -> Value {
+    let mut entry = activity(10, ENTRY, "FinalFill", 1000);
+    entry["ExecutionPrice"] = json!(100);
+    entry["ActivityTime"] = json!("2098-01-01T12:00:00Z");
+    entry
+}
+
+#[test]
+fn review_history_requires_every_recorded_fill_including_its_time() {
+    for entry in [None, Some("2098-01-01T12:00:01Z")] {
+        let c = Case::new();
+        c.add(c.row(0, Action::Entry));
+        let mut rows = vec![activity(20, "", "FinalFill", 1000)];
+        if let Some(at) = entry {
+            let mut wrong = recorded_entry();
+            wrong["ActivityTime"] = json!(at);
+            rows.push(wrong);
+        }
+        assert!(
+            c.apply(rows).is_err(),
+            "missing or mismatched entry accepted"
+        );
+    }
+}
+
+#[test]
+fn review_empty_history_after_dispatch_refuses() {
+    let c = Case::new();
+    let mut marker = c.row(0, Action::Declare);
+    c.add(marker.clone());
+    marker.correction_of = Some(ENTRY.into());
+    marker.reason = Some("entry_dispatch".into());
+    c.add(marker);
+    assert!(
+        c.apply(vec![]).is_err(),
+        "dispatch missing from empty history accepted"
+    );
+}
+
+#[tokio::test]
+async fn review_unfiltered_last_checks_every_page_for_missing_references() {
+    for key in [ENTRY, EXIT, STOP] {
+        let c = Case::new();
+        let data = if key == ENTRY {
+            c.add(c.row(0, Action::Declare));
+            vec![]
+        } else {
+            c.add(c.row(0, Action::Entry));
+            c.exit(key, false);
+            vec![recorded_entry(), activity(20, "", "FinalFill", 1000)]
+        };
+        let mut earlier = activity(24, "", "Expired", 1000);
+        earlier["ActivityTime"] = json!("2097-12-31T23:00:00Z");
+        let server = Server {
+            history: vec![
+                json!({"Data":[activity(25,key,"Cancelled",1000)],"__count":2}),
+                json!({"Data":[earlier],"__count":2,"__next":"/cs/v1/audit/orderactivities?EntryType=Last&$skip=1"}),
+                json!({"Data":data,"__count":data.len()}),
+            ],
+            ..Default::default()
+        };
+        let error = run_server(&c, server).await.expect_err("unfiltered match");
+        assert!(
+            error.to_string().contains("reference found in unfiltered"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_legacy_missing_requires_independent_last_request() {
+    let c = Case::new();
+    c.add(c.row(0, Action::Declare));
+    let trace = run_server(&c, Server::default())
+        .await
+        .expect("both absent");
+    assert_eq!(trace[4], "GET /cs/v1/audit/orderactivities?EntryType=Last");
+    c.check(0);
+}
+
+#[test]
+fn review_same_day_kill_after_resume_is_durable_and_recoverable() {
+    use saxo_node::forward_control::{Control, evaluate};
+    let c = Case::new();
+    let j = c.journal();
+    let time = START + time::Duration::minutes(30);
+    let check = |state: &Replay| {
+        evaluate(
+            &c.plan,
+            &j,
+            &state.input(time, "A", None, None, &c.plan),
+            &c.args.kill,
+            None,
+        )
+        .expect("control")
+    };
+    let mut state = Replay::empty(Environment::Sim);
+    for round in 1..=3 {
+        fs::write(&c.args.kill, "kill").expect("kill");
+        assert_eq!(check(&state), Control::Killed);
+        fs::remove_file(&c.args.kill).expect("remove");
+        state = j.replay(&Default::default()).expect("replay");
+        assert_eq!(check(&state), Control::Killed, "restart after kill {round}");
+        assert_eq!(j.read().expect("rows").len(), round * 4 - 2);
+        c.apply(vec![]).expect("recover");
+        state = j.replay(&Default::default()).expect("resumed");
+        assert_eq!(check(&state), Control::Continue);
+        ForwardState::prepare(&c.plan, &j, &state, 0, time, &c.args.kill).expect("restart");
+    }
+}
+
+#[test]
+fn review_clock_skew_requires_identity_and_stops_at_five_seconds() {
+    for (at, units, ok) in [
+        ("2098-01-01T11:59:55Z", Some(1000), true),
+        ("2098-01-01T11:59:54.999Z", Some(1000), false),
+        ("2098-01-01T11:59:55Z", None, false),
+        ("2098-01-01T11:59:55Z", Some(999), false),
+    ] {
+        let c = Case::new();
+        let mut row = c.row(0, Action::Declare);
+        row.units = units;
+        c.add(row);
+        let mut entry = recorded_entry();
+        entry["ActivityTime"] = json!(at);
+        assert_eq!(
+            c.apply(vec![entry, activity(20, "", "FinalFill", 1000)])
+                .is_ok(),
+            ok
+        );
+        if ok {
+            c.check(1_234_000);
+        }
+    }
+}
+
+#[test]
+fn review_expired_plan_recovery_only() {
+    let c = Case::new();
+    let path = c.args.plan.as_ref().expect("path");
+    let later = datetime!(2098-01-04 12:00 UTC);
+    assert_eq!(
+        Plan::read(path, later).expect_err("expired"),
+        "expired plan"
+    );
+    let mut out = Vec::new();
+    let plan = recovery_plan(&c.args, later, &mut out).expect("recover expired plan");
+    assert!(
+        String::from_utf8(out)
+            .expect("warning")
+            .contains("plan expired on 2098-01-03")
+    );
+    c.add(c.row(0, Action::Kill));
+    let work = Work::load(&c.args, &plan).expect("load").expect("work");
+    let evidence = broker::synthetic(&work, vec![], later).expect("audit");
+    work.apply(&evidence, |_| Ok(())).expect("recover");
+    c.check(0);
+}
+
+#[test]
+fn review_confirmation_shows_order_and_interval() {
+    let c = Case::new();
+    c.add(c.row(0, Action::Entry));
+    let w = c.work();
+    let e = broker::synthetic(
+        &w,
+        vec![recorded_entry(), activity(20, "", "FinalFill", 1000)],
+        NOW,
+    )
+    .expect("audit");
+    let mut out = Vec::new();
+    let before = c.bytes();
+    assert!(
+        w.apply(&e, |rows| {
+            table(&mut out, rows, &e)?;
+            bail!("decline")
+        })
+        .is_err()
+    );
+    assert_eq!(before, c.bytes());
+    let table = String::from_utf8(out).expect("table");
+    for expected in [
+        "side",
+        "status",
+        "realized_pnl_jpy",
+        "order_id",
+        "Sell",
+        "filled",
+        "1234.000",
+        " 20 ",
+        "2098-01-01T00:00:00Z",
+        "2098-01-02T11:00:00Z",
+        "broker_orders=2",
+    ] {
+        assert!(table.contains(expected), "{expected} missing from {table}");
+    }
+    assert!(!table.contains("synthetic-"));
+}
+
+#[test]
+fn review_another_kill_after_aggregate_manual_close_checks_recorded_executions() {
+    let c = Case::new();
+    c.add(c.row(0, Action::Entry));
+    c.add(c.row(0, Action::Kill));
+    let data = vec![
+        recorded_entry(),
+        activity(20, "", "FinalFill", 300),
+        activity(21, "", "FinalFill", 700),
+    ];
+    c.apply(data.clone()).expect("manual close");
+    c.add(c.row(0, Action::Kill));
+    assert!(c.apply(data[..2].to_vec()).is_err());
+    let mut mismatch = data.clone();
+    mismatch[1]["ExecutionPrice"] = json!(101.235);
+    assert!(c.apply(mismatch).is_err());
+    c.apply(data).expect("second recovery");
+    c.check(1_234_000);
+}
+
+#[test]
+fn review_midnight_query_includes_early_matching_order() {
+    let c = Case::new();
+    let mut declaration = c.row(0, Action::Declare);
+    declaration.recorded_at = "2098-01-01T00:00:01Z".into();
+    declaration.declared_at = Some(declaration.recorded_at.clone());
+    c.add(declaration);
+    let mut order = activity(10, ENTRY, "Rejected", 1000);
+    order["ActivityTime"] = json!("2097-12-31T23:59:56Z");
+    c.apply(vec![order]).expect("skew at midnight");
+    c.check(0);
+}
+
+#[tokio::test]
+async fn review_dispatch_with_nonempty_history_requires_independent_absence() {
+    let c = Case::new();
+    let mut marker = c.row(0, Action::Declare);
+    c.add(marker.clone());
+    marker.correction_of = Some(ENTRY.into());
+    marker.reason = Some("entry_dispatch".into());
+    c.add(marker);
+    let unrelated = activity(24, "", "Expired", 1000);
+    let server = Server {
+        history: vec![
+            json!({"Data":[activity(20,ENTRY,"FinalFill",1000)],"__count":1}),
+            json!({"Data":[unrelated],"__count":1}),
+        ],
+        ..Default::default()
+    };
+    let err = run_server(&c, server).await.expect_err("dispatch found");
+    assert!(err.to_string().contains("reference found in unfiltered"));
 }

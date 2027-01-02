@@ -174,11 +174,15 @@ For a human-run recovery, stop the supervisor and forward process first. Leave t
 saxo-node recover --env sim --plan PLAN --journal JOURNAL --app-key-file APP --account-key-file ACCOUNT --kill-file KILL --redirect http://localhost:34567/cb [--halt-file HALT]
 ```
 
-The command acquires both locks and requires terminal input. A clean journal prints `nothing to recover` and exits 0 before login. Otherwise it opens a SIM browser login. Broker reads require one active SIM account and two flat snapshots at least three seconds apart, with the complete activity history between them. A missing declaration needs ten minutes since declaration or dispatch, whichever is later. An unresolved cancel ends when its order has a terminal journal outcome, including a stop fill. A manual close needs exact opposite fills after entry for one open leg. An active halt, incomplete evidence or an ambiguous match fails closed with exit 6.
+The command acquires both locks and requires terminal input. Recovery alone accepts an expired plan and prints a warning. A clean journal prints `nothing to recover (checked journal only, broker was not queried)` and exits 0 before login. Otherwise it opens a SIM browser login. Broker reads require one active SIM account and two flat snapshots at least three seconds apart, with the complete activity history between them.
 
-Check the table before typing exactly `RECOVER`. Recovery appends to a mode-600 temporary copy, checks replay, then publishes a sanitized `recover-<sha256>.json` beside the journal before atomically replacing the journal. A crash before replacement can leave temporary files or unused evidence. The journal remains unchanged until replacement, and a retry after replacement finds the complete set of rows. For a manual close spanning orders the journal identifies the last fill's order and the evidence lists each fill. A kill file still blocks the engine. The human removes it only after checking both the broker and journal.
+Every recorded order in the query interval must match the broker fills. Empty history with a recorded fill or dispatch refuses recovery. For a missing order the command checks every page of a second query using `EntryType=Last` without dates. The reference must be absent in both queries and at least ten minutes must have elapsed since declaration or dispatch, whichever is later. A broker activity may precede the local send time by up to five seconds only with matching reference, side and quantity. The broker's own fill chronology remains strict.
 
-Offline verification uses loopback and absent credentials. The command below must exit 6, print `recover: terminal stdin required` to stderr and preserve the journal and kill file without creating any evidence.
+An unresolved cancel ends when its order has a terminal journal outcome, including a stop fill. A manual close needs exact opposite fills after entry for one open leg. An active halt, incomplete evidence or an ambiguous match fails closed with exit 6. Each new kill after a same-day resume is durable and needs a new recovery.
+
+The confirmation shows the UTC query interval, instrument order count, leg, event date, action, side, status, units, price, realized profit or loss in JPY excluding swap, order ID and reason. Check the table before typing exactly `RECOVER`. Recovery appends to a mode-600 temporary copy, checks replay, then publishes a sanitized `recover-<sha256>.json` beside the journal before atomically replacing the journal. A crash before replacement can leave temporary files or unused evidence. The journal remains unchanged until replacement, and a retry after replacement finds the complete set of rows. For a manual close spanning orders the journal identifies the last fill's order and the evidence lists each fill. A kill file still blocks the engine. The human removes it only after checking both the broker and journal.
+
+Offline verification uses loopback and absent credentials. The first invocation must exit 6 and print `recover: terminal stdin required`. The second uses a pseudo-terminal and an empty journal. Expect exit 0 and a journal-only message. Both must preserve the journal and kill file without creating any evidence.
 
 ```bash
 python3 - <<'PY_RECOVER'
@@ -200,6 +204,18 @@ with tempfile.TemporaryDirectory(prefix="saxo-recover-") as d:
     assert (r.returncode, r.stdout, r.stderr.strip()) == (6, "", "recover: terminal stdin required")
     assert journal.read_bytes() == kill.read_bytes() == b"" and not list(root.glob("recover-*.json"))
     print("recover-offline-refusal-ok")
+    import os, pty
+    master, slave = pty.openpty()
+    try:
+        r = subprocess.run(args, stdin=slave, capture_output=True, text=True, timeout=5)
+    finally:
+        os.close(master)
+        os.close(slave)
+    print(f"recover exit={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+    assert r.returncode == 0 and not r.stdout and "nothing to recover" in r.stderr
+    assert "journal only" in r.stderr and "broker was not queried" in r.stderr
+    assert journal.read_bytes() == kill.read_bytes() == b"" and not list(root.glob("recover-*.json"))
+    print("recover-offline-noop-ok")
 PY_RECOVER
 cargo nextest run --locked -p saxo-node -E 'test(recover::tests::) | test(recover_requires_interactive_sim)'
 ```

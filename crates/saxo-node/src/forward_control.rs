@@ -35,7 +35,10 @@ fn record(
             .map_err(|e| anyhow::anyhow!("journal: {e}"))?;
         if existing
             .iter()
-            .any(|r| r.idem_key == key && r.action == action)
+            .rev()
+            .filter(|r| r.correction_of.is_none() && r.idem_key == key)
+            .take_while(|r| action != Action::Kill || r.action != Action::Resume)
+            .any(|r| r.action == action)
         {
             continue;
         }

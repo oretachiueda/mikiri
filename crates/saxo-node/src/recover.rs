@@ -26,6 +26,8 @@ use time::{
     format_description::well_known::{Iso8601, Rfc3339},
 };
 
+const CLOCK_SKEW: time::Duration = time::Duration::seconds(5);
+
 fn parse_time(s: &str) -> anyhow::Result<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).context("invalid timestamp")
 }
@@ -112,9 +114,32 @@ fn start_time(plan: &Plan, state: &Replay, rows: &[Row]) -> anyhow::Result<Offse
         {
             at = at.min(parse_time(t)?.to_offset(UtcOffset::UTC));
         }
+        // A broker event can precede the local declaration, including at
+        // midnight. Widen the GET itself instead of accepting out-of-range data.
+        if row.action == Action::Declare {
+            at = at.min(
+                parse_time(&row.recorded_at)?
+                    .to_offset(UtcOffset::UTC)
+                    .checked_sub(CLOCK_SKEW)
+                    .context("invalid declaration time")?,
+            );
+        }
         first = Some(first.map_or(at, |prev: OffsetDateTime| prev.min(at)));
     }
     first.context("unresolved journal without a recoverable declaration")
+}
+
+fn recovery_plan(args: &Args, now: OffsetDateTime, mut out: impl Write) -> anyhow::Result<Plan> {
+    let plan = Plan::read_for_recovery(args.plan.as_deref().context("missing plan")?)
+        .map_err(|_| anyhow::anyhow!("invalid plan"))?;
+    if plan.expires < now.to_offset(plan.utc_offset).date() {
+        writeln!(
+            out,
+            "Warning: plan expired on {}. SIM journal recovery only.",
+            plan.expires
+        )?;
+    }
+    Ok(plan)
 }
 
 pub(super) fn run(args: &Args) -> Outcome {
@@ -122,15 +147,15 @@ pub(super) fn run(args: &Args) -> Outcome {
         .map_err(|_| (6, "recover: serve lock unavailable".into()))?;
     let _journal = forward_strategy::lock_journal(args)
         .map_err(|_| (6, "recover: journal lock unavailable".into()))?;
-    let plan = forward_strategy::preflight(args)
-        .map_err(|_| (6, "recover: invalid plan or journal".into()))?;
+    let plan = recovery_plan(args, OffsetDateTime::now_utc(), std::io::stderr().lock())
+        .map_err(|_| (6, "recover: cannot load recovery plan".into()))?;
     // Require an actual operator even if stdin contains the exact word.
     if !std::io::stdin().is_terminal() {
         return Err((6, "recover: terminal stdin required".into()));
     }
     let result = get_runtime().block_on(async {
         let Some(work) = Work::load(args, &plan)? else {
-            diagnostic!("nothing to recover");
+            diagnostic!("nothing to recover (checked journal only, broker was not queried)");
             return Ok(());
         };
         let app =
@@ -153,7 +178,7 @@ pub(super) fn run(args: &Args) -> Outcome {
         )
         .await
         .context("broker reads timed out")??;
-        work.apply(&evidence, confirm)
+        work.apply(&evidence, |rows| confirm(rows, &evidence))
     });
     result.map_err(|e: anyhow::Error| (6, format!("recover: {e}")))?;
     if args.kill.try_exists().unwrap_or(true) {
@@ -164,26 +189,59 @@ pub(super) fn run(args: &Args) -> Outcome {
     Ok(())
 }
 
-fn confirm(rows: &[Row]) -> anyhow::Result<()> {
-    let mut out = std::io::stderr().lock();
-    writeln!(out, "SIM recovery\nleg  date  action  units  price  reason")?;
+fn table(mut out: impl Write, rows: &[Row], evidence: &broker::Evidence) -> anyhow::Result<()> {
+    writeln!(
+        out,
+        "SIM recovery  {} to {}  broker_orders={}",
+        evidence.from.format(&Rfc3339)?,
+        evidence.until.format(&Rfc3339)?,
+        evidence.orders.len()
+    )?;
+    writeln!(
+        out,
+        "leg  date  action  side  status  units  price  realized_pnl_jpy_ex_swap  order_id  reason"
+    )?;
+    let money = |v: Option<Milli>| -> anyhow::Result<String> {
+        Ok(v.as_ref()
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_else(|| "-".into()))
+    };
     for row in rows {
+        let broker = evidence.orders.iter().find(|(_, order)| {
+            order.reference == row.idem_key
+                && matches!(row.action, Action::Entry | Action::Exit | Action::StopExit)
+        });
+        let side = row.side.or_else(|| broker.map(|(_, order)| order.side));
+        let id = row
+            .order_id
+            .as_deref()
+            .or_else(|| broker.map(|(id, _)| id.as_str()));
         writeln!(
             out,
-            "{}  {}  {}  {}  {}  {}",
+            "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
             row.leg,
             row.tokyo_date,
             serde_json::to_string(&row.action)?.trim_matches('"'),
+            match side {
+                Some(Side::Buy) => "Buy",
+                Some(Side::Sell) => "Sell",
+                None => "-",
+            },
+            serde_json::to_string(&row.status)?.trim_matches('"'),
             row.units.map_or_else(|| "-".into(), |n| n.to_string()),
-            row.fill_price
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?
-                .as_deref()
-                .unwrap_or("-"),
+            money(row.fill_price)?,
+            money(row.realized_pnl_jpy_ex_swap)?,
+            id.unwrap_or("-"),
             row.reason.as_deref().unwrap_or("-")
         )?;
     }
+    Ok(())
+}
+
+fn confirm(rows: &[Row], evidence: &broker::Evidence) -> anyhow::Result<()> {
+    let mut out = std::io::stderr().lock();
+    table(&mut out, rows, evidence)?;
     write!(
         out,
         "Check the SIM account and fills. Type RECOVER to commit: "

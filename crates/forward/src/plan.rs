@@ -129,6 +129,13 @@ impl Window {
 }
 impl Plan {
     pub fn read(path: &Path, now: OffsetDateTime) -> Result<Self, String> {
+        Self::parse_file(path, Some(now))
+    }
+    /// For reviewing an existing SIM journal only. Never authorizes trading.
+    pub fn read_for_recovery(path: &Path) -> Result<Self, String> {
+        Self::parse_file(path, None)
+    }
+    fn parse_file(path: &Path, now: Option<OffsetDateTime>) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         if file
             .metadata()
@@ -146,7 +153,7 @@ impl Plan {
         let utc_offset =
             UtcOffset::from_whole_seconds(raw.utc_offset_seconds).map_err(|e| e.to_string())?;
         let expires = date(&raw.expires)?;
-        if expires < now.to_offset(utc_offset).date() {
+        if now.is_some_and(|now| expires < now.to_offset(utc_offset).date()) {
             return Err("expired plan".into());
         }
         let event_dates: Vec<Date> = raw

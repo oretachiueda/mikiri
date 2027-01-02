@@ -117,7 +117,8 @@ fn outcome(
     row.reason = Some(
         if let Some(order) = order {
             ensure!(
-                order.first >= sent
+                (order.first >= sent
+                    || (units == Some(order.requested) && sent - order.first <= CLOCK_SKEW))
                     && Some(order.side) == row.side
                     && units.is_none_or(|n| n == order.requested),
                 "order does not match declaration"
@@ -147,6 +148,10 @@ fn outcome(
             }
         } else {
             ensure!(
+                evidence.absent.contains(&declaration.idem_key),
+                "independent absence check required"
+            );
+            ensure!(
                 evidence.until - sent >= time::Duration::minutes(10),
                 "broker absence requires ten minutes since declaration or dispatch"
             );
@@ -171,36 +176,67 @@ fn classify<'a>(
     let rows = &work.rows;
     let mut own = HashMap::new();
     let mut manual = Vec::new();
+    // Validate in the journal-to-broker direction too. A matching page
+    // count alone says nothing about the server's interpretation of dates.
+    let mut verified = std::collections::HashSet::new();
+    let mut recorded_manual = Vec::new();
+    let interval = evidence.from..=evidence.until;
+    for row in rows {
+        let time = parse_time(row.fill_time.as_deref().unwrap_or(&row.recorded_at))?;
+        if !interval.contains(&time) {
+            continue;
+        }
+        if row.reason.as_deref() == Some("entry_dispatch") {
+            ensure!(
+                !evidence.orders.is_empty(),
+                "empty broker history despite journal dispatch"
+            );
+        }
+        let Some(id) = &row.order_id else { continue };
+        let order = evidence
+            .orders
+            .get(id)
+            .context("recorded order missing from broker history")?;
+        if row.action == Action::ManualClose {
+            recorded_manual.push((time, row));
+            continue;
+        }
+        ensure!(
+            row.fill_price.is_some()
+                && row.idem_key == order.reference
+                && row.side == Some(order.side)
+                && row.units == Some(order.fills.iter().map(|f| f.units).sum())
+                && order.fills.last().is_some_and(|f| f.time == time)
+                && (row.status == Status::Filled) == (order.status == "FinalFill"),
+            "broker conflicts with recorded fill"
+        );
+        let mut totals = FillTotals::new(order.requested)?;
+        for fill in &order.fills {
+            totals.add(fill.units, fill.price)?;
+        }
+        let average = totals.average()?;
+        if row.action == Action::Entry
+            && work
+                .initial
+                .positions
+                .iter()
+                .any(|p| p.leg == row.leg && p.event_date.to_string() == row.tokyo_date)
+        {
+            exact_basis(&order.fills, average)?;
+        }
+        ensure!(
+            row.fill_price == Some(average),
+            "broker price conflicts with journal"
+        );
+        if row.action != Action::Entry {
+            verify_close(row, rows, &order.fills)?;
+        }
+        verified.insert(id);
+    }
     for (id, order) in &evidence.orders {
         let key = order.reference.as_str();
-        let recorded = rows
-            .iter()
-            .rev()
-            .find(|r| r.order_id.as_ref() == Some(id) && r.fill_price.is_some());
-        if let Some(r) = recorded {
-            ensure!(
-                (r.idem_key == key || r.action == Action::ManualClose)
-                    && r.side == Some(order.side)
-                    && r.units == Some(order.fills.iter().map(|f| f.units).sum()),
-                "broker conflicts with recorded fill"
-            );
-            let mut totals = FillTotals::new(order.requested)?;
-            for fill in &order.fills {
-                totals.add(fill.units, fill.price)?;
-            }
-            if r.action == Action::Entry
-                && work
-                    .initial
-                    .positions
-                    .iter()
-                    .any(|p| p.leg == r.leg && p.event_date.to_string() == r.tokyo_date)
-            {
-                exact_basis(&order.fills, totals.average()?)?;
-            }
-            ensure!(
-                r.fill_price == Some(totals.average()?),
-                "broker price conflicts with journal"
-            );
+        if verified.contains(id) {
+            continue;
         } else if rows
             .iter()
             .any(|r| r.action == Action::Declare && r.idem_key == key)
@@ -227,7 +263,40 @@ fn classify<'a>(
         }
     }
     manual.sort_by_key(|f| f.time);
+    // A prior manual close stores the last order ID and aggregate execution
+    // values. Consume its complete chronological prefix exactly once.
+    recorded_manual.sort_by_key(|(at, _)| *at);
+    for (time, row) in recorded_manual {
+        let end = manual.partition_point(|f| f.time <= time);
+        verify_close(row, rows, &manual[..end])?;
+        manual.drain(..end);
+    }
     Ok((own, manual))
+}
+
+fn verify_close(row: &Row, rows: &[Row], fills: &[Fill]) -> anyhow::Result<()> {
+    let rebuilt = fill_row(
+        row.clone(),
+        row.action,
+        row.units.context("missing recorded quantity")?,
+        Terminal::Filled,
+        fills,
+        rows,
+        row.source_sha256.as_deref().context("missing source")?,
+    )?;
+    ensure!(
+        rebuilt.order_id == row.order_id
+            && rebuilt.fill_price == row.fill_price
+            && parse_time(
+                rebuilt
+                    .fill_time
+                    .as_deref()
+                    .context("missing broker time")?
+            )? == parse_time(row.fill_time.as_deref().context("missing journal time")?)?
+            && rebuilt.realized_pnl_jpy_ex_swap == row.realized_pnl_jpy_ex_swap,
+        "broker conflicts with recorded closing executions"
+    );
+    Ok(())
 }
 
 fn manual_close(

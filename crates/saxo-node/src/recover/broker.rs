@@ -1,7 +1,7 @@
 use super::*;
 use saxo::http::SimReader;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const HISTORY: &str = "/cs/v1/audit/orderactivities";
 
@@ -192,7 +192,70 @@ pub(super) struct Evidence {
     pub from: OffsetDateTime,
     pub until: OffsetDateTime,
     pub orders: BTreeMap<String, Order>,
+    pub absent: BTreeSet<String>,
     pub bytes: Vec<u8>,
+}
+
+fn missing(rows: &[Row], orders: &BTreeMap<String, Order>) -> BTreeSet<String> {
+    unresolved(rows)
+        .filter(|d| !orders.values().any(|order| order.reference == d.idem_key))
+        .map(|d| d.idem_key.clone())
+        .collect()
+}
+
+// Last is deliberately independent of the time filter. Its rows need not
+// include prior partial executions, so never use them for fill accounting.
+async fn confirm_absence(
+    reader: &mut SimReader,
+    account: &Account<'_>,
+    absent: &BTreeSet<String>,
+    orders: &BTreeMap<String, Order>,
+    from: OffsetDateTime,
+    until: OffsetDateTime,
+) -> anyhow::Result<usize> {
+    if absent.is_empty() {
+        return Ok(0);
+    }
+    let last = pages(reader, HISTORY, "?EntryType=Last").await?;
+    for row in &last {
+        let reference = match row.get("ExternalReference") {
+            None => "",
+            Some(value) => value.as_str().context("invalid unfiltered reference")?,
+        };
+        ensure!(
+            !absent.contains(reference),
+            "missing reference found in unfiltered broker history"
+        );
+        if !account.target(row)? {
+            continue;
+        }
+        let id = row["OrderId"]
+            .as_str()
+            .filter(|s| digits(s))
+            .context("invalid unfiltered order id")?;
+        let at = parse_time(
+            row["ActivityTime"]
+                .as_str()
+                .context("missing unfiltered activity time")?,
+        )?;
+        ensure!(
+            row["SubStatus"] == "Confirmed"
+                && matches!(
+                    row["Status"].as_str(),
+                    Some("FinalFill" | "Cancelled" | "Expired" | "DoneForDay" | "Rejected")
+                ),
+            "unconfirmed unfiltered order"
+        );
+        if (from..=until).contains(&at) {
+            ensure!(
+                orders
+                    .get(id)
+                    .is_some_and(|o| o.reference == reference && row["Status"] == o.status),
+                "unfiltered history contradicts time-filtered history"
+            );
+        }
+    }
+    Ok(last.len())
 }
 
 pub(super) async fn collect(
@@ -227,13 +290,18 @@ pub(super) async fn collect(
     );
     let data = pages(&mut reader, HISTORY, &query).await?;
     let (orders, audit) = history(data, &account, rows, from, until)?;
+    let absent = missing(rows, &orders);
+    let last_count = confirm_absence(&mut reader, &account, &absent, &orders, from, until).await?;
     tokio::time::sleep_until(earliest).await;
     let second = flat(&mut reader, &account).await?;
     let bytes = serde_json::to_vec(&json!({
         "instrument":"USD/JPY.SAXO", "from":from.format(&Rfc3339)?, "until":until.format(&Rfc3339)?,
-        "snapshots":[first,second], "activities":audit
+        "snapshots":[first,second], "activities":audit,
+        "unfiltered_last_count": (!absent.is_empty()).then_some(last_count),
+        "absent_references":absent
     }))?;
     Ok(Evidence {
+        absent,
         from,
         until,
         orders,
@@ -418,6 +486,8 @@ pub(super) fn synthetic(
         until,
     )?;
     Ok(Evidence {
+        // Synthetic history models an empty independent Last response.
+        absent: missing(&work.rows, &orders),
         orders,
         from: work.from,
         until,
