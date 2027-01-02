@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct SaxoExecutionClientConfig {
+    pub kill_file: Option<std::path::PathBuf>,
     pub recovery_references: HashSet<ClientOrderId>,
     pub env: Env,
     pub account_key: String,
@@ -15,6 +16,7 @@ pub struct SaxoExecutionClientConfig {
 impl SaxoExecutionClientConfig {
     pub fn new(env: Env, account_key: String, tokens: Arc<Mutex<TokenManager>>) -> Self {
         Self {
+            kill_file: None,
             recovery_references: HashSet::new(),
             env,
             account_key,
@@ -72,6 +74,7 @@ mod tests {
     fn debug_hides_secrets() {
         let tokens = Arc::new(Mutex::new(TokenManager::test_token()));
         let execution = SaxoExecutionClientConfig {
+            kill_file: None,
             recovery_references: HashSet::new(),
             env: Env::Sim,
             account_key: "secret-key".into(),

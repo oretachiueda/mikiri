@@ -145,6 +145,7 @@ impl FillAccumulator {
         };
         anyhow::ensure!(row.side == Some(side), "Human: fill side mismatch");
         match terminal {
+            Terminal::Filled if row.reason.as_deref() == Some("reserved") => row.reason = None,
             Terminal::Filled => {}
             Terminal::Canceled => row.reason = Some("canceled".into()),
             Terminal::Expired => row.reason = Some("expired".into()),

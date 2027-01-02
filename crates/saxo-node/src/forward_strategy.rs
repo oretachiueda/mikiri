@@ -34,6 +34,103 @@ use std::{
 };
 use time::{OffsetDateTime, Time, format_description::well_known::Rfc3339};
 
+const STOP_CONFIRMATION_LIMIT: time::Duration = time::Duration::seconds(15);
+const EXIT_RETRY_DELAY: time::Duration = time::Duration::seconds(1);
+const ENTRY_ALERT_DELAY: time::Duration = time::Duration::seconds(15);
+const RESTART_ENTRY_LIMIT: time::Duration = time::Duration::seconds(60);
+
+type Tokens = Arc<tokio::sync::Mutex<saxo::auth::TokenManager>>;
+
+// Only the strategy can spend an exit key. The background task only reads
+// positions and sleeps outside the token lock between failed reads.
+#[derive(Debug)]
+struct PositionCheck {
+    previous: String,
+    expected: i64,
+    result: tokio::sync::oneshot::Receiver<bool>,
+}
+
+impl PositionCheck {
+    fn start(
+        previous: String,
+        expected: i64,
+        tokens: Tokens,
+        deadline: OffsetDateTime,
+    ) -> anyhow::Result<Self> {
+        let (mut tx, result) = tokio::sync::oneshot::channel();
+        let http = saxo::http::SaxoHttp::new(saxo::env::Env::Sim)?;
+        let remaining = Duration::try_from(deadline - OffsetDateTime::now_utc())?;
+        tokio::runtime::Handle::try_current()?.spawn(async move {
+            let check = async {
+                loop {
+                    let result = saxo::execution::position_matches(
+                        &http,
+                        &mut *tokens.lock().await,
+                        nautilus_model::identifiers::AccountId::from("SAXO-001"),
+                        expected,
+                    )
+                    .await;
+                    if let Ok(matches) = result {
+                        return matches;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            tokio::select! {
+                _ = tx.closed() => {},
+                value = tokio::time::timeout(remaining, check) => {
+                    if let Ok(matches) = value {
+                        let _ = tx.send(matches);
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            previous,
+            expected,
+            result,
+        })
+    }
+}
+
+// With no cached order after startup there is no Nautilus order to update.
+// A late reference requires reconciliation, never a replacement submission.
+fn watch_missing_entry(
+    key: String,
+    tokens: Tokens,
+) -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
+    let (mut tx, result) = tokio::sync::oneshot::channel();
+    let http = saxo::http::SaxoHttp::new(saxo::env::Env::Sim)?;
+    tokio::runtime::Handle::try_current()?.spawn(async move {
+        let watch = async {
+            loop {
+                let reply = http
+                    .get(
+                        &mut *tokens.lock().await,
+                        "/cs/v1/audit/orderactivities?EntryType=Last",
+                    )
+                    .await;
+                if let Ok(reply) = reply
+                    && reply.status == 200
+                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&reply.body)
+                    && let Some(rows) = value["Data"].as_array()
+                    && rows
+                        .iter()
+                        .any(|r| r["ExternalReference"].as_str() == Some(key.as_str()))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            _ = tx.closed() => {},
+            () = watch => { let _ = tx.send(()); }
+        }
+    });
+    Ok(result)
+}
+
 pub fn preflight(args: &Args) -> anyhow::Result<Plan> {
     let journal_path = journal_path(args)?;
     let plan = read_plan(args)?;
@@ -146,7 +243,15 @@ pub struct Forward {
     quote: Option<Quote>,
     state: Option<ForwardState>,
     fills: HashMap<String, OrderLifecycle>,
-    moves: HashMap<String, i64>,
+    moves: HashMap<String, (i64, OffsetDateTime)>,
+    warned_moves: HashSet<String>,
+    warned_entries: HashSet<String>,
+    missing_entries: HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+    lost_stops: HashSet<String>,
+    tokens: Tokens,
+    position_check: Option<PositionCheck>,
+    warned_stops: HashSet<String>,
+    awaiting_quote_since: Option<OffsetDateTime>,
 }
 
 fn journal<'a>(path: &std::path::Path, plan: &'a Plan) -> Journal<'a> {
@@ -230,6 +335,7 @@ impl Forward {
         args: &Args,
         handle: LiveNodeHandle,
         result: Arc<Mutex<Option<i32>>>,
+        tokens: Tokens,
     ) -> anyhow::Result<Self> {
         preflight(args)?;
         let plan = read_plan(args)?;
@@ -255,6 +361,14 @@ impl Forward {
             state: None,
             fills: HashMap::new(),
             moves: HashMap::new(),
+            warned_moves: HashSet::new(),
+            warned_entries: HashSet::new(),
+            missing_entries: HashMap::new(),
+            lost_stops: HashSet::new(),
+            tokens,
+            position_check: None,
+            warned_stops: HashSet::new(),
+            awaiting_quote_since: None,
         })
     }
 
@@ -332,10 +446,9 @@ impl Forward {
             return self.summary(&restored, &rows, "reached until");
         }
         if !self.dry_run {
-            for row in rows
-                .iter()
-                .filter(|r| r.action == Record::Declare && r.side.is_some())
-            {
+            for row in rows.iter().filter(|r| {
+                r.action == Record::Declare && r.side.is_some() && r.correction_of.is_none()
+            }) {
                 let order = cache.order(&reference(&row.idem_key)?);
                 let resolution = reconcile_intent(&journal, row, order.is_some())?;
                 if resolution == Resolution::Track
@@ -353,7 +466,10 @@ impl Forward {
                         _ => anyhow::bail!("Human: unknown closed broker order"),
                     };
                     write_unfilled(&journal, row.clone(), trade_action(&self.plan, row), reason)?;
-                    anyhow::ensure!(reason != "rejected", "Human: recovered order was rejected");
+                    anyhow::ensure!(
+                        reason != "rejected" || trade_action(&self.plan, row) != Record::Entry,
+                        "Human: recovered entry was rejected"
+                    );
                 }
             }
             let rows = journal.read_or_empty().map_err(anyhow::Error::msg)?;
@@ -423,16 +539,12 @@ impl Forward {
             .ok_or_else(|| anyhow::anyhow!("Human: inconsistent stop quantity"))?;
         let (state, quantity, trigger_milli) = if let Some(row) = outcome {
             let state = match row.reason.as_deref() {
-                Some("canceled") => OrderState::Done,
-                Some("rejected" | "expired") => OrderState::Refused,
+                Some("canceled" | "expired") => OrderState::Done,
+                Some("rejected" | "not_sent") => OrderState::Refused,
                 _ => OrderState::Unknown,
             };
             (state, intent.units.unwrap_or(0), 0)
-        } else {
-            let cache = self.cache();
-            let order = cache
-                .order(&reference(&key)?)
-                .ok_or_else(|| anyhow::anyhow!("Human: broker stop missing"))?;
+        } else if let Some(order) = self.cache().order(&reference(&key)?) {
             anyhow::ensure!(
                 order.order_type() == OrderType::StopMarket,
                 "Human: invalid stop type"
@@ -449,10 +561,24 @@ impl Forward {
                     .ok_or_else(|| anyhow::anyhow!("Human: stop trigger missing"))?
                     .to_string(),
             )?;
-            (order_state(order.status()), quantity, price.0)
+            // Wait for the terminal event to reach the journal before releasing the stop.
+            let state = if order.is_closed() {
+                OrderState::Unknown
+            } else {
+                order_state(order.status())
+            };
+            (state, quantity, price.0)
+        } else {
+            (OrderState::Unknown, intent.units.unwrap_or(0), 0)
         };
+        anyhow::ensure!(
+            entry.status != Status::Partial
+                || (state == OrderState::Working && quantity == remaining)
+                || outcome.is_some(),
+            "Human: partial entry, verify stop for {remaining} units before continuing"
+        );
         let mut move_state = match self.moves.get(&key) {
-            Some(requested) if *requested == trigger_milli => MoveState::Done,
+            Some((requested, _)) if *requested == trigger_milli => MoveState::Done,
             Some(_) => MoveState::Working,
             None => MoveState::NotAttempted,
         };
@@ -481,6 +607,29 @@ impl Forward {
         let cache = self.cache();
         let open = cache.orders_open_count(None, Some(&self.instrument), None, None, None);
         let net = self.broker_units()?;
+        // A clock deadline cannot turn an open position or an unacknowledged
+        // write into a successful run. Pre-window permits have not been sent.
+        let unresolved = restored.orders.iter().any(|o| {
+            matches!(o.state, OrderState::Unknown | OrderState::Working)
+                && !self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.permits.contains_key(&o.key))
+        });
+        anyhow::ensure!(
+            self.dry_run
+                || (open == 0
+                    && net == 0
+                    && restored.positions.is_empty()
+                    && !unresolved
+                    && !restored
+                        .cancellations
+                        .iter()
+                        .any(|c| c.state == OrderState::Unknown)
+                    && cache.orders_inflight_count(None, Some(&self.instrument), None, None, None)
+                        == 0),
+            "Human: forward {reason} with unresolved orders or open position. Check broker now"
+        );
         let date = OffsetDateTime::now_utc()
             .to_offset(self.plan.utc_offset)
             .date()
@@ -551,9 +700,7 @@ impl Forward {
         if self.until.is_some_and(|until| local.time() >= until) {
             return self.summary(&restored, &rows, "reached until");
         }
-        if !restored.positions.is_empty() && self.quote.is_none() {
-            return Ok(());
-        }
+
         let halted = if self.dry_run {
             self.halt.as_ref().map_or(Ok(false), |p| p.try_exists())?
         } else {
@@ -577,7 +724,9 @@ impl Forward {
             if order.state == OrderState::Unknown
                 && let Some(live) = cache.order(&reference(&order.key)?)
             {
-                order.state = order_state(live.status());
+                if !live.is_closed() {
+                    order.state = order_state(live.status());
+                }
                 order.filled_units = live
                     .filled_qty()
                     .as_decimal()
@@ -591,6 +740,46 @@ impl Forward {
                 .orders
                 .retain(|o| !state.permits.contains_key(&o.key));
         }
+        for entry in restored
+            .orders
+            .iter()
+            .filter(|o| o.kind == Kind::Entry && o.state == OrderState::Unknown)
+        {
+            let sent = rows
+                .iter()
+                .find(|r| r.idem_key == entry.key && r.reason.as_deref() == Some("entry_dispatch"))
+                .map(|r| OffsetDateTime::parse(&r.recorded_at, &Rfc3339))
+                .transpose()?
+                .unwrap_or(entry.recorded_at);
+            anyhow::ensure!(now >= sent, "Human: entry clock moved backwards");
+            if now - sent >= ENTRY_ALERT_DELAY && self.warned_entries.insert(entry.key.clone()) {
+                diagnostic!(
+                    "Alert: {} entry unresolved, a position may be open without protection. Check broker now",
+                    entry.leg
+                );
+            }
+            if !self.dry_run && self.cache().order(&reference(&entry.key)?).is_none() {
+                anyhow::ensure!(
+                    now - sent < RESTART_ENTRY_LIMIT,
+                    "Human: entry unresolved after restart, check broker now"
+                );
+                match self.missing_entries.entry(entry.key.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(watch_missing_entry(entry.key.clone(), self.tokens.clone())?);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        anyhow::ensure!(
+                            matches!(
+                                slot.get_mut().try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            ),
+                            "Human: entry may have reached broker after restart, reconcile now"
+                        );
+                    }
+                }
+            }
+        }
+        let cache = self.cache();
         let open_orders = cache.orders_open_count(None, Some(&self.instrument), None, None, None)
             + cache.orders_inflight_count(None, Some(&self.instrument), None, None, None);
         let mut all_done = self.plan.event_dates.contains(&local.date())
@@ -598,7 +787,8 @@ impl Forward {
             && open_orders == 0
             && restored.orders.iter().all(|o| {
                 o.state == OrderState::Done
-                    || (o.state == OrderState::Refused && o.event_date < local.date())
+                    || (o.state == OrderState::Refused
+                        && (o.kind == Kind::Exit || o.event_date < local.date()))
             });
         for leg in &self.plan.legs {
             let stop = restored
@@ -608,6 +798,58 @@ impl Forward {
                 .map(|p| self.stop_snapshot(&rows, &restored, p))
                 .transpose()?
                 .flatten();
+            if let Some(stop) = &stop
+                && stop.state == OrderState::Unknown
+                && !self.warned_stops.contains(&stop.key)
+            {
+                let fill_time = rows
+                    .iter()
+                    .find(|r| {
+                        r.leg == leg.name
+                            && r.tokyo_date == stop.event_date.to_string()
+                            && r.action == Record::Entry
+                    })
+                    .and_then(|r| r.fill_time.as_deref())
+                    .ok_or_else(|| anyhow::anyhow!("Human: missing entry fill time"))?;
+                if now - OffsetDateTime::parse(fill_time, &Rfc3339)? >= STOP_CONFIRMATION_LIMIT {
+                    self.warned_stops.insert(stop.key.clone());
+                    diagnostic!(
+                        "Alert: {} position open, protective stop still unconfirmed. Check broker orders now",
+                        leg.name
+                    );
+                }
+            }
+            if let Some(stop) = &stop {
+                let due = stop
+                    .event_date
+                    .with_time(leg.exit.start)
+                    .assume_offset(self.plan.utc_offset);
+                if stop.state == OrderState::Done
+                    && now < due
+                    && !rows
+                        .iter()
+                        .any(|r| r.action == Record::Cancel && r.idem_key == stop.key)
+                    && self.lost_stops.insert(stop.key.clone())
+                {
+                    diagnostic!(
+                        "Alert: {} protection lost, stop canceled or expired. Position open until scheduled exit",
+                        leg.name
+                    );
+                }
+                if stop.state == OrderState::Working
+                    && stop.move_state == MoveState::Working
+                    && self
+                        .moves
+                        .get(&stop.key)
+                        .is_some_and(|(_, at)| now - *at >= STOP_CONFIRMATION_LIMIT || now >= due)
+                    && self.warned_moves.insert(stop.key.clone())
+                {
+                    diagnostic!(
+                        "Alert: {} stop change unconfirmed. Check trigger, keeping scheduled exit",
+                        leg.name
+                    );
+                }
+            }
             let mut input = restored.input(now, &leg.name, self.quote, stop.as_ref(), &self.plan);
             if self.state.as_ref().is_some_and(|state| {
                 rows.iter().any(|r| {
@@ -623,6 +865,7 @@ impl Forward {
                 !restored.orders.iter().any(|order| {
                     order.leg == leg.name
                         && order.event_date == local.date()
+                        && order.kind == Kind::Entry
                         && order.state == OrderState::Refused
                 }),
                 "Human: unresolved refused order for {}",
@@ -631,7 +874,26 @@ impl Forward {
             all_done &= input.entry_attempted;
             let action = decide::next(&self.plan, &input);
             match action {
-                Action::Human | Action::Alert => anyhow::bail!("{action:?}: {}", leg.name),
+                Action::Human
+                    if stop
+                        .as_ref()
+                        .is_some_and(|s| s.state == OrderState::Unknown) =>
+                {
+                    anyhow::bail!(
+                        "Human: {} position open, protective stop unresolved at exit. Check broker orders and position now",
+                        leg.name
+                    )
+                }
+                Action::Human if restored.positions.iter().any(|p| p.leg == leg.name) => {
+                    anyhow::bail!(
+                        "Human: {} position open, exit unresolved or limit reached. Check broker orders and position now",
+                        leg.name
+                    )
+                }
+                Action::Human | Action::Alert => anyhow::bail!(
+                    "{action:?}: {} check broker orders and position now",
+                    leg.name
+                ),
                 Action::Killed => {
                     self.finish(4, "forward killed");
                     return Ok(());
@@ -641,6 +903,112 @@ impl Forward {
                 _ => {
                     let leg_name = leg.name.clone();
                     let position = restored.positions.iter().find(|p| p.leg == leg_name);
+                    if matches!(
+                        action,
+                        Action::Open { .. }
+                            | Action::Submit {
+                                kind: Kind::Entry,
+                                ..
+                            }
+                    ) && restored
+                        .orders
+                        .iter()
+                        .any(|o| o.kind == Kind::Entry && o.state == OrderState::Unknown)
+                    {
+                        continue;
+                    }
+                    // A pending cancellation (including a lost DELETE response)
+                    // freezes all writes until terminal activity resolves the original order.
+                    if restored
+                        .cancellations
+                        .iter()
+                        .any(|c| c.state == OrderState::Unknown)
+                    {
+                        continue;
+                    }
+                    let previous_exit = position.and_then(|p| {
+                        restored.orders.iter().rev().find(|o| {
+                            o.kind == Kind::Exit
+                                && o.leg == leg_name
+                                && o.event_date == p.event_date
+                        })
+                    });
+                    if matches!(
+                        action,
+                        Action::Submit {
+                            kind: Kind::Exit,
+                            ..
+                        }
+                    ) && self.quote.is_none()
+                        && previous_exit.is_none()
+                    {
+                        // Nautilus denies market orders without an initial price after restart.
+                        // Do not spend the exit budget while the subscription starts.
+                        let since = *self.awaiting_quote_since.get_or_insert(now);
+                        anyhow::ensure!(
+                            now >= since && now - since < time::Duration::seconds(5),
+                            "Human: {} position open, no initial quote for exit",
+                            leg_name
+                        );
+                        continue;
+                    }
+
+                    if let Action::Submit {
+                        kind: Kind::Exit, ..
+                    } = &action
+                        && let Some(p) = position
+                        && let Some(previous) = previous_exit
+                    {
+                        anyhow::ensure!(
+                            now >= previous.recorded_at,
+                            "Human: exit clock moved backwards"
+                        );
+                        let net = self.broker_units()?;
+                        broker_matches(&restored.positions, net)?;
+                        let end = p
+                            .event_date
+                            .with_time(leg.exit.end)
+                            .assume_offset(self.plan.utc_offset);
+                        let sent = OffsetDateTime::parse(
+                            &declaration(&rows, &previous.key)?.recorded_at,
+                            &Rfc3339,
+                        )?;
+                        let deadline = if sent >= end {
+                            sent + decide::LATE_EXIT_GRACE
+                        } else {
+                            end
+                        };
+                        anyhow::ensure!(
+                            now < deadline,
+                            "Human: position open, exit verification deadline reached"
+                        );
+                        if self.quote.is_none() || now - previous.recorded_at < EXIT_RETRY_DELAY {
+                            return Ok(());
+                        }
+                        let Some(check) = self.position_check.as_mut() else {
+                            self.position_check = Some(PositionCheck::start(
+                                previous.key.clone(),
+                                net,
+                                self.tokens.clone(),
+                                deadline,
+                            )?);
+                            return Ok(());
+                        };
+                        anyhow::ensure!(
+                            check.previous == previous.key && check.expected == net,
+                            "Human: position changed during verification"
+                        );
+                        match check.result.try_recv() {
+                            Ok(true) => self.position_check = None,
+                            Ok(false) => anyhow::bail!(
+                                "Human: journal and broker positions differ, exit not sent"
+                            ),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Ok(()),
+                            Err(_) => {
+                                anyhow::bail!("Human: position open, exit verification failed")
+                            }
+                        }
+                    }
                     return self.execute(action, &leg_name, position, now, &rows);
                 }
             }
@@ -659,6 +1027,7 @@ impl Forward {
         now: OffsetDateTime,
         rows: &[Row],
     ) -> anyhow::Result<()> {
+        let mut params = None;
         let journal = journal(&self.journal, &self.plan);
         let leg = self
             .plan
@@ -688,6 +1057,29 @@ impl Forward {
                         "started_after_declaration_window",
                     );
                 };
+                // Correct the reservation before the first possible POST. A crash
+                // after this append leaves an unresolved order, never a missed one.
+                let mut marker = declaration(rows, key)?.clone();
+                marker.correction_of = Some(key.clone());
+                marker.reason = Some("entry_dispatch".into());
+                marker.recorded_at = now.format(&Rfc3339)?;
+                marker.units = Some(*units);
+                journal.append(&marker).map_err(anyhow::Error::msg)?;
+                let local = now.to_offset(self.plan.utc_offset);
+                params = Some(nautilus_core::Params::new(
+                    [
+                        (
+                            "entry_start".into(),
+                            local.replace_time(leg.entry.start).unix_timestamp().into(),
+                        ),
+                        (
+                            "entry_end".into(),
+                            local.replace_time(leg.entry.end).unix_timestamp().into(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ));
                 let stop = if matches!(action, Action::Open { .. }) {
                     let mut row = entry_intent(&self.plan, leg, now)?;
                     row.action = Record::Exit;
@@ -730,6 +1122,28 @@ impl Forward {
             }
             Action::CancelStop { key } | Action::Cancel { key } => {
                 let mut row = declaration(rows, key)?.clone();
+                let used = rows
+                    .iter()
+                    .filter(|r| r.action == Record::Cancel && r.event_id == row.event_id)
+                    .count();
+                let limit = leg
+                    .order_limits
+                    .cancel
+                    .checked_sub(u32::try_from(used)?)
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| anyhow::anyhow!("Human: cancellation budget exhausted"))?;
+                // An entry cancellation uses one slot. The protective stop is the
+                // last possible cancellation for this event and reserves the rest.
+                let limit = if matches!(action, Action::CancelStop { .. }) {
+                    limit
+                } else {
+                    1
+                };
+                params = Some(nautilus_core::Params::new(
+                    [("cancel_limit".into(), limit.into())]
+                        .into_iter()
+                        .collect(),
+                ));
                 row.action = Record::Cancel;
                 row.recorded_at = now.format(&Rfc3339)?;
                 row.side = None;
@@ -738,7 +1152,7 @@ impl Forward {
                 (None, None)
             }
             Action::MoveStop { key, trigger_milli } => {
-                self.moves.insert(key.clone(), *trigger_milli);
+                self.moves.insert(key.clone(), (*trigger_milli, now));
                 (None, None)
             }
             Action::MissedLate | Action::SkippedSpread | Action::SkippedSize | Action::Halted => {
@@ -767,7 +1181,7 @@ impl Forward {
             kill_file: &kill,
         };
         dispatch(
-            &mut NautilusSink(self),
+            &mut NautilusSink(self, params),
             action,
             permit,
             stop_permit,
@@ -793,6 +1207,11 @@ impl Forward {
 
     fn book(&mut self, event: OrderEventAny) -> anyhow::Result<()> {
         let id = event.client_order_id();
+        if matches!(&event,OrderEventAny::ModifyDenied(e) if e.reason.as_str()==saxo::execution::CHANGE_UNCONFIRMED)
+        {
+            // evaluate alerts once if the price is still unconfirmed.
+            return Ok(());
+        }
         let (event, rejected) = match event {
             OrderEventAny::Filled(fill) => (
                 Event::Filled {
@@ -804,11 +1223,44 @@ impl Forward {
                 },
                 false,
             ),
-            OrderEventAny::Canceled(_) => (Event::Canceled, false),
-            OrderEventAny::Expired(_) => (Event::Expired, false),
-            OrderEventAny::Rejected(_) | OrderEventAny::Denied(_) => (Event::Rejected, true),
+            // Reconciliation can synthesize timeouts. Never turn those into
+            // permission to send a replacement order, even after restart.
+            OrderEventAny::Canceled(e) if !e.reconciliation => (Event::Canceled, false),
+            OrderEventAny::Expired(e) if !e.reconciliation => (Event::Expired, false),
+            OrderEventAny::Rejected(e)
+                if !e.reconciliation && e.reason.as_str() == saxo::execution::NOT_SENT =>
+            {
+                (Event::NotSent, true)
+            }
+            OrderEventAny::Denied(e) if e.reason.as_str() == saxo::execution::NOT_SENT => {
+                (Event::NotSent, true)
+            }
+            OrderEventAny::Rejected(e)
+                if !e.reconciliation && e.reason.as_str() == saxo::execution::REJECTED =>
+            {
+                (Event::Rejected, true)
+            }
+            OrderEventAny::Rejected(_)
+            | OrderEventAny::Denied(_)
+            | OrderEventAny::Canceled(_)
+            | OrderEventAny::Expired(_) => {
+                anyhow::bail!("Human: order outcome lacks Saxo confirmation, check broker now")
+            }
             OrderEventAny::ModifyDenied(_) | OrderEventAny::ModifyRejected(_) => {
-                anyhow::bail!("Alert: stop modification rejected")
+                anyhow::ensure!(
+                    self.moves.contains_key(id.as_ref())
+                        && self
+                            .cache()
+                            .order(&id)
+                            .is_some_and(|o| order_state(o.status()) == OrderState::Working),
+                    "Human: stop change failed, original stop unresolved"
+                );
+                if self.warned_moves.insert(id.to_string()) {
+                    diagnostic!(
+                        "Alert: {id} stop change rejected. Keeping working stop and scheduled exit"
+                    );
+                }
+                return Ok(());
             }
             OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_) => {
                 anyhow::bail!("Human: cancellation rejected")
@@ -854,7 +1306,39 @@ impl Forward {
         if order.is_closed() {
             self.fills.remove(&key);
         }
-        anyhow::ensure!(!rejected, "Human: order rejected: {key}");
+        anyhow::ensure!(
+            !rejected || trade_action(&self.plan, intent) != Record::Entry,
+            "Human: entry rejected or not sent: {key}"
+        );
+        if trade_action(&self.plan, intent) == Record::Entry
+            && order.is_closed()
+            && order.filled_qty().is_zero()
+            && rows.iter().any(|r| {
+                r.action == Record::Declare
+                    && r.event_id == intent.event_id
+                    && protective(&self.plan, r)
+            })
+            && !rows
+                .iter()
+                .any(|r| r.event_id == intent.event_id && r.action == Record::StopExit)
+        {
+            anyhow::bail!("Human: entry closed without fills, verify related stop is inactive now");
+        }
+        if trade_action(&self.plan, intent) == Record::Entry
+            && order.is_closed()
+            && !order.filled_qty().is_zero()
+            && order.filled_qty() != order.quantity()
+            && self
+                .plan
+                .legs
+                .iter()
+                .any(|leg| leg.name == intent.leg && leg.stop.enabled)
+        {
+            anyhow::bail!(
+                "Human: partial entry, verify protective stop for {} filled units now",
+                order.filled_qty()
+            );
+        }
         Ok(())
     }
 
@@ -876,6 +1360,8 @@ impl DataActor for Forward {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.position_check = None;
+        self.missing_entries.clear();
         self.clock().cancel_timer("forward-poll");
         self.unsubscribe_quotes(self.instrument, Some(ClientId::new("SAXO")), None);
         Ok(())

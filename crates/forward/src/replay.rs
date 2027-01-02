@@ -4,7 +4,10 @@ use crate::{
     plan::Plan,
 };
 use std::collections::{HashMap, HashSet};
-use time::{Date, OffsetDateTime, format_description::well_known::Iso8601};
+use time::{
+    Date, OffsetDateTime,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 #[derive(Debug)]
 pub struct Replay {
@@ -157,13 +160,11 @@ fn replay(
                 output.attempted.insert((r.leg.clone(), date));
             }
             let state = match (r.status, r.reason.as_deref()) {
-                (Status::Skipped, Some("rejected")) | (Status::Missed, Some("restart"))
-                    if kind == Kind::Exit =>
-                {
-                    OrderState::Refused
-                }
-                (Status::Skipped, Some("rejected")) => OrderState::Refused,
-                (Status::Scheduled | Status::Partial, None) => OrderState::Unknown,
+                (Status::Skipped, Some("rejected" | "not_sent")) => OrderState::Refused,
+                // An old restart miss is not proof an exit never reached the broker.
+                (Status::Missed, Some("restart")) if kind == Kind::Exit => OrderState::Unknown,
+                (Status::Partial, Some("canceled" | "expired")) => OrderState::Done,
+                (Status::Scheduled | Status::Partial, _) => OrderState::Unknown,
                 _ => OrderState::Done,
             };
             output.orders.push(Order {
@@ -171,6 +172,8 @@ fn replay(
                 event_date: date,
                 key: r.idem_key.clone(),
                 kind,
+                recorded_at: OffsetDateTime::parse(&r.recorded_at, &Rfc3339)
+                    .map_err(|_| "invalid order timestamp")?,
                 state,
                 filled_units: r.units.unwrap_or(0),
             });
@@ -186,7 +189,9 @@ fn replay(
                             other.action,
                             Action::Entry | Action::Exit | Action::StopExit
                         )
-                        && other.reason.as_deref() == Some("canceled")
+                        && (matches!(other.status, Status::Filled | Status::Skipped)
+                            || (other.status == Status::Partial
+                                && matches!(other.reason.as_deref(), Some("canceled" | "expired"))))
                 }) {
                     OrderState::Done
                 } else {
@@ -378,6 +383,144 @@ mod tests {
         let r = evaluate(&[row(), first, correction], 1);
         assert_eq!(r.realized_milli, 2500);
         assert!(r.positions.is_empty());
+    }
+
+    #[test]
+    fn regression_late_exit_waits_from_declaration_across_restart() {
+        let plan = plan();
+        for days in [0, 1] {
+            let sent = now() + time::Duration::days(days) + time::Duration::hours(2);
+            let mut exit = close(0);
+            exit.action = Action::Declare;
+            exit.status = Status::Scheduled;
+            exit.reason = Some("exit_late".into());
+            exit.recorded_at = format!("{}T05:15:00+01:00", sent.date());
+            let state = evaluate(&[row(), exit], 1000);
+            assert_eq!(state.orders[1].state, OrderState::Unknown);
+            for (seconds, expected) in [
+                (1, Decision::Wait),
+                (59, Decision::Wait),
+                (60, Decision::Human),
+                (86400, Decision::Human),
+            ] {
+                let input = state.input(
+                    sent + time::Duration::seconds(seconds),
+                    "A",
+                    None,
+                    None,
+                    &plan,
+                );
+                assert_eq!(decide::next(&plan, &input), expected);
+            }
+        }
+    }
+    // Keep the broker's outstanding amount separate from replay. Partial executions
+    // are visible to the broker before the terminal row reaches the journal.
+    proptest::proptest! {
+        #[test]
+        fn closing_risk_never_exceeds_open_units(
+            events in proptest::collection::vec((0_u8..6, -40_i64..100, 1_i64..10), 1..36),
+            late in proptest::bool::ANY,
+        ) {
+            let mut plan = plan();
+            plan.legs[0].order_limits.exit = 3;
+            let mut rows = vec![row()];
+            let mut clock = now() + time::Duration::minutes(if late { 70 } else { 55 });
+            let mut outstanding = 0;
+            let mut open = 10;
+            let mut accepted = false;
+            let mut human = false;
+            // Once random activity stops, advance beyond any remaining grace
+            // periods without inventing a terminal response.
+            for (event, jump, qty) in events.into_iter().chain([(0, 3600, 1); 3]) {
+                if open == 0 {
+                    break;
+                }
+                clock += time::Duration::seconds(jump);
+                let mut state = evaluate(&rows, 1000);
+                if accepted {
+                    state.orders.last_mut().expect("order").state = OrderState::Working;
+                }
+                match decide::next(&plan, &state.input(clock, "A", None, None, &plan)) {
+                    Decision::Human => {
+                        human = true;
+                        break;
+                    }
+                    Decision::Wait => {}
+                    Decision::Submit {
+                        key,
+                        units,
+                        kind: Kind::Exit,
+                        exit_late,
+                        ..
+                    } => {
+                        outstanding += units;
+                        proptest::prop_assert!(outstanding <= open);
+                        let mut declaration = close(0);
+                        declaration.idem_key = key;
+                        declaration.units = Some(units);
+                        declaration.status = Status::Scheduled;
+                        declaration.action = Action::Declare;
+                        declaration.reason = exit_late.then(|| "exit_late".into());
+                        declaration.recorded_at = format!(
+                            "{}T{:02}:{:02}:{:02}+01:00",
+                            clock.date(),
+                            clock.hour(),
+                            clock.minute(),
+                            clock.second()
+                        );
+                        rows.push(declaration);
+                    }
+                    other => panic!("unexpected decision {other:?}"),
+                }
+                if outstanding == 0 {
+                    continue;
+                }
+                let mut outcome = rows.last().expect("pending").clone();
+                let requested = outcome.units.expect("requested");
+                match event {
+                    0 => continue, // response lost, status still unknown
+                    1 => {
+                        accepted = true;
+                        continue;
+                    }
+                    2 if outstanding == requested => {
+                        outcome.status = Status::Skipped;
+                        outcome.units = None;
+                        outcome.reason = Some("rejected".into());
+                    }
+                    3 | 4 if outstanding > 1 => {
+                        let fill = qty.min(outstanding - 1);
+                        outstanding -= fill;
+                        open -= fill;
+                        if event == 3 {
+                            accepted = true;
+                            continue;
+                        }
+                        outcome.status = Status::Partial;
+                        outcome.units = Some(requested - outstanding);
+                        outcome.reason = Some("canceled".into());
+                    }
+                    _ => {
+                        open -= outstanding;
+                        outcome.status = Status::Filled;
+                    }
+                }
+                outcome.action = Action::Exit;
+                rows.push(outcome);
+                outstanding = 0;
+                accepted = false;
+                proptest::prop_assert_eq!(
+                    evaluate(&rows, 1000)
+                        .positions
+                        .first()
+                        .map_or(0, |p| p.units),
+                    open
+                );
+            }
+            proptest::prop_assert!(outstanding <= open);
+            proptest::prop_assert!(open == 0 || human);
+        }
     }
     #[test]
     fn replay_uses_keys_and_preserves_unknown() {

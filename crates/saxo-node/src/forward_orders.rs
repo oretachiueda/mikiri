@@ -459,7 +459,9 @@ cancel=1
         let p = plan(dir.path());
         let path = dir.path().join("journal");
         let j = Journal::new(&path, Environment::Sim, &p, HashSet::new());
-        let _permit = j.begin(intent()).expect("begin");
+        let mut reservation = intent();
+        reservation.reason = Some("reserved".into());
+        let _permit = j.begin(reservation).expect("begin");
         let declaration = j.read().expect("read").remove(0);
         assert_eq!(
             reconcile_intent(&j, &declaration, true).expect("track"),
