@@ -34,7 +34,7 @@ use std::{
 };
 use time::{OffsetDateTime, Time, format_description::well_known::Rfc3339};
 
-pub fn preflight(args: &Args) -> anyhow::Result<()> {
+pub fn preflight(args: &Args) -> anyhow::Result<Plan> {
     let journal_path = journal_path(args)?;
     let plan = read_plan(args)?;
     let _: InstrumentId = plan
@@ -56,14 +56,33 @@ pub fn preflight(args: &Args) -> anyhow::Result<()> {
     if let Some(halt) = &args.halt {
         let _ = halt.try_exists()?;
     }
-    Ok(())
+    Ok(plan)
 }
 pub fn recovery_references(args: &Args) -> anyhow::Result<HashSet<ClientOrderId>> {
     let plan = read_plan(args)?;
-    let journal = journal(journal_path(args)?, &plan);
+    Ok(recovery(args, &plan)?.1)
+}
+
+pub fn ensure_flat(args: &Args, plan: &Plan) -> anyhow::Result<()> {
+    let (restored, references) = recovery(args, plan)?;
+    anyhow::ensure!(
+        restored.positions.is_empty()
+            && references.is_empty()
+            && !restored
+                .orders
+                .iter()
+                .any(|order| order.state == OrderState::Unknown),
+        "journal requires recovery"
+    );
+    Ok(())
+}
+
+fn recovery(args: &Args, plan: &Plan) -> anyhow::Result<(Replay, HashSet<ClientOrderId>)> {
+    let journal = journal(journal_path(args)?, plan);
     let rows = journal.read_or_empty().map_err(anyhow::Error::msg)?;
     let restored = replay(&journal, &rows, None)?;
-    rows.iter()
+    let references = rows
+        .iter()
         .filter(|r| r.action == Record::Declare && r.side.is_some())
         .filter(|row| {
             restored
@@ -76,12 +95,17 @@ pub fn recovery_references(args: &Args) -> anyhow::Result<HashSet<ClientOrderId>
                 })
         })
         .map(|row| reference(&row.idem_key))
-        .collect()
+        .collect::<anyhow::Result<_>>()?;
+    Ok((restored, references))
 }
 
 pub fn lock_journal(args: &Args) -> anyhow::Result<File> {
+    lock(args, ".lock")
+}
+
+pub fn lock(args: &Args, suffix: &str) -> anyhow::Result<File> {
     let mut path = journal_path(args)?.as_os_str().to_owned();
-    path.push(".lock");
+    path.push(suffix);
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -239,11 +263,11 @@ impl Forward {
     }
 
     fn finish(&self, code: i32, reason: &str) {
-        eprintln!("{reason}");
         if let Ok(mut result) = self.result.lock() {
             *result = Some(code);
         }
         self.handle.stop();
+        diagnostic!("{reason}");
     }
 
     fn broker_units(&self) -> anyhow::Result<i64> {
@@ -613,7 +637,7 @@ impl Forward {
                     return Ok(());
                 }
                 Action::Wait => {}
-                _ if self.dry_run => eprintln!("forward dry-run {}: {action:?}", leg.name),
+                _ if self.dry_run => diagnostic!("forward dry-run {}: {action:?}", leg.name),
                 _ => {
                     let leg_name = leg.name.clone();
                     let position = restored.positions.iter().find(|p| p.leg == leg_name);

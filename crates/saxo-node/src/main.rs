@@ -1,10 +1,19 @@
+// A detached SIM session can outlive the terminal that supplied stderr.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod forward_strategy;
+mod serve;
 mod strategy;
 use nautilus_common::{enums::Environment, live::get_runtime, logging::logger::LoggerConfig};
 use nautilus_live::{config::RoutingConfig, node::LiveNode};
 use nautilus_model::identifiers::TraderId;
 use saxo::{
-    auth::{AppKey, Pkce, RedirectUri, TokenManager, wait_for_code},
+    auth::{AppKey, Login, Pkce, RedirectUri, TokenManager, wait_for_code},
     config::{SaxoDataClientConfig, SaxoExecutionClientConfig},
     env::Env,
     factories::{SaxoDataClientFactory, SaxoExecutionClientFactory},
@@ -66,17 +75,34 @@ struct Args {
     until: Option<time::Time>,
     dry_run: bool,
 }
-fn parse() -> anyhow::Result<Args> {
+enum Launch {
+    Interactive,
+    Feed,
+    Serve(time::Time),
+}
+
+fn parse() -> anyhow::Result<(Args, Launch)> {
     let mut it = std::env::args().skip(1);
-    let command = match it.next().as_deref() {
+    let verb = it.next();
+    let command = match verb.as_deref() {
         Some("check") => Command::Check,
         Some("sim-roundtrip") => Command::SimRoundtrip,
-        Some("forward") => Command::Forward,
-        _ => anyhow::bail!("expected check, sim-roundtrip or forward"),
+        Some("forward" | "serve") => Command::Forward,
+        _ => anyhow::bail!("expected check, sim-roundtrip, forward or serve"),
     };
     let mut opts = HashMap::new();
     let mut dry_run = false;
+    let mut token_stdin = false;
     while let Some(opt) = it.next() {
+        if opt == "--token-stdin" {
+            anyhow::ensure!(
+                verb.as_deref() == Some("forward"),
+                "--token-stdin requires forward"
+            );
+            anyhow::ensure!(!token_stdin, "duplicate option");
+            token_stdin = true;
+            continue;
+        }
         if opt == "--dry-run" {
             anyhow::ensure!(!dry_run, "duplicate option");
             dry_run = true;
@@ -96,6 +122,7 @@ fn parse() -> anyhow::Result<Args> {
                     | "--journal"
                     | "--halt-file"
                     | "--until"
+                    | "--start"
             ),
             "unknown option"
         );
@@ -132,16 +159,30 @@ fn parse() -> anyhow::Result<Args> {
         required("--plan")?;
         required("--journal")?;
     }
+    let clock = |name: &str| {
+        time::Time::parse(
+            &required(name)?,
+            &time::macros::format_description!("[hour]:[minute]:[second]"),
+        )
+        .map_err(|_| anyhow::anyhow!("invalid {name}"))
+    };
+    let launch = if verb.as_deref() == Some("serve") {
+        let start = clock("--start")?;
+        required("--until")?;
+        Launch::Serve(start)
+    } else {
+        anyhow::ensure!(!opts.contains_key("--start"), "--start requires serve");
+        if token_stdin {
+            Launch::Feed
+        } else {
+            Launch::Interactive
+        }
+    };
     let until = opts
-        .get("--until")
-        .map(|s| {
-            time::Time::parse(
-                s,
-                &time::macros::format_description!("[hour]:[minute]:[second]"),
-            )
-        })
+        .contains_key("--until")
+        .then(|| clock("--until"))
         .transpose()?;
-    Ok(Args {
+    let args = Args {
         command,
         out: opts
             .get("--out")
@@ -156,59 +197,61 @@ fn parse() -> anyhow::Result<Args> {
         halt: opts.get("--halt-file").map(PathBuf::from),
         until,
         dry_run,
-    })
+    };
+    Ok((args, launch))
 }
+
+type Outcome<T = ()> = Result<T, (i32, String)>;
+
 fn main() {
-    let args = match parse() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
-    if args.kill.try_exists().unwrap_or(true) {
-        eprintln!("kill file present");
-        std::process::exit(4);
-    }
-    if args.command == Command::Forward
-        && let Err(e) = forward_strategy::preflight(&args)
-    {
-        eprintln!("forward preflight failed: {e:#}");
-        std::process::exit(2);
-    }
-    let _journal_lock = match (args.command == Command::Forward && !args.dry_run)
-        .then(|| forward_strategy::lock_journal(&args))
-        .transpose()
-    {
-        Ok(lock) => lock,
-        Err(e) => {
-            eprintln!("forward: {e:#}");
-            std::process::exit(6);
-        }
-    };
-    let app = match AppKey::from_file(&args.app) {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("invalid app key file");
-            std::process::exit(2);
-        }
-    };
-    let account = match AccountKey::from_file(&args.account) {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("invalid account key file");
-            std::process::exit(2);
-        }
-    };
-    let code = get_runtime().block_on(run(args, app, account));
-    if let Err((code, message)) = code {
-        eprintln!("{message}");
+    if let Err((code, message)) = execute() {
+        diagnostic!("{message}");
         std::process::exit(code);
     }
 }
-async fn run(args: Args, app: AppKey, account: AccountKey) -> Result<(), (i32, String)> {
+
+fn execute() -> Outcome {
+    let (args, launch) = parse().map_err(|e| (2, e.to_string()))?;
+    if args.kill.try_exists().unwrap_or(true) {
+        return Err((4, "kill file present".into()));
+    }
+    let supervisor = if let Launch::Serve(start) = launch {
+        Some(serve::Supervisor::prepare(&args, start)?)
+    } else {
+        if args.command == Command::Forward {
+            forward_strategy::preflight(&args)
+                .map_err(|e| (2, format!("forward preflight failed: {e:#}")))?;
+        }
+        None
+    };
+    let _journal_lock = (supervisor.is_none() && args.command == Command::Forward && !args.dry_run)
+        .then(|| forward_strategy::lock_journal(&args))
+        .transpose()
+        .map_err(|e| (6, format!("forward: {e:#}")))?;
+    let app = AppKey::from_file(&args.app).map_err(|_| (2, "invalid app key file".into()))?;
+    let account =
+        AccountKey::from_file(&args.account).map_err(|_| (2, "invalid account key file".into()))?;
+    if let Some(supervisor) = supervisor {
+        get_runtime().block_on(supervisor.run(&args, app))
+    } else {
+        get_runtime().block_on(run(args, app, account, matches!(launch, Launch::Feed)))
+    }
+}
+
+async fn run(args: Args, app: AppKey, account: AccountKey, feed: bool) -> Outcome {
     let (login, deadline) = login_before_deadline(
-        login(&args, app),
+        async {
+            if feed {
+                let reader = std::io::BufReader::new(std::io::stdin());
+                TokenManager::from_reader(reader)
+                    .await
+                    .map_err(|e| (3, e.to_string()))
+            } else {
+                login(&args, app)
+                    .await
+                    .map(|login| TokenManager::Local(Box::new(login)))
+            }
+        },
         &args.kill,
         Duration::from_secs(args.timeout),
     )
@@ -234,7 +277,7 @@ async fn login_before_deadline<T>(
     };
     Ok((token, Instant::now() + timeout))
 }
-async fn login(args: &Args, app: AppKey) -> Result<TokenManager, (i32, String)> {
+async fn login(args: &Args, app: AppKey) -> Outcome<Login> {
     let login = async {
         let redirect = RedirectUri::new(&args.redirect)?;
         let authority = args
@@ -255,7 +298,11 @@ async fn login(args: &Args, app: AppKey) -> Result<TokenManager, (i32, String)> 
             .stderr(std::process::Stdio::null())
             .status()?;
         anyhow::ensure!(status.success(), "browser failed");
-        println!("opened Saxo SIM login in the default browser");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stdout(),
+            "opened Saxo SIM login in the default browser"
+        );
         let code = wait_for_code(
             listener,
             &format!("/{path}"),
@@ -263,7 +310,7 @@ async fn login(args: &Args, app: AppKey) -> Result<TokenManager, (i32, String)> 
             Instant::now() + Duration::from_secs(300),
         )
         .await?;
-        Ok::<_, anyhow::Error>(TokenManager::exchange(Env::Sim, &app, pkce, &redirect, code).await?)
+        Ok::<_, anyhow::Error>(Login::exchange(Env::Sim, &app, pkce, &redirect, code).await?)
     }
     .await
     .map_err(|e| (3, format!("login failed: {e:#}")))?;
