@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 pub(crate) struct Tracked {
     pub order: OrderAny,
     pub venue_id: Option<String>,
+    pub pending_change: Option<nautilus_core::UUID4>,
     seen: HashSet<String>,
     accepted: bool,
     filled: u64,
@@ -31,6 +32,7 @@ impl Tracked {
         Self {
             order,
             venue_id,
+            pending_change: None,
             seen: HashSet::new(),
             accepted: false,
             filled: 0,
@@ -119,7 +121,8 @@ pub(crate) async fn poll(
         let fate = parse::fate(json, &id);
         let mut sorted: Vec<_> = rows
             .iter()
-            .filter(|r| r["OrderId"].as_str() == Some(&id))
+            // Filter before deduplication. Confirmation can reuse the request log ID.
+            .filter(|r| r["OrderId"].as_str() == Some(&id) && parse::activity_evidence(r))
             .collect();
         sorted.sort_by(|a, b| {
             a["ActivityTime"]
@@ -243,6 +246,7 @@ pub(crate) async fn poll(
                         .and_then(|p| Price::new_checked(p, 3).ok())
                     {
                         let is_stop = tracked.order.order_type() == OrderType::StopMarket;
+                        tracked.pending_change = None;
                         emitter.emit_order_updated(
                             &tracked.order,
                             venue,
@@ -276,7 +280,12 @@ pub(crate) async fn poll(
                     true
                 }
                 Some("Rejected") => {
-                    emitter.emit_order_rejected(&tracked.order, "Saxo rejected order", time, false);
+                    emitter.emit_order_rejected(
+                        &tracked.order,
+                        crate::execution::REJECTED,
+                        time,
+                        false,
+                    );
                     terminal = true;
                     true
                 }
@@ -502,6 +511,7 @@ mod tests {
             let rows = value["Data"].as_array_mut().expect("data");
             rows.truncate(1);
             rows[0]["Status"] = status.into();
+            rows[0]["SubStatus"] = "Confirmed".into();
             let (events, retained) = run_history(value, false).await;
             assert!(!retained);
             assert_eq!(events.len(), 2);
@@ -516,6 +526,7 @@ mod tests {
             let rows = value["Data"].as_array_mut().expect("data");
             rows.truncate(1);
             rows[0]["Status"] = "Changed".into();
+            rows[0]["SubStatus"] = "Confirmed".into();
             rows[0]["Price"] = 145.911.into();
             let (events, retained) = run_history(value, stop).await;
             assert!(retained);

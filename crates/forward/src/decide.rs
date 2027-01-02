@@ -43,7 +43,7 @@ pub struct Position {
     pub bid_milli: i64,
 }
 
-const LATE_EXIT_GRACE: Duration = Duration::seconds(60);
+pub const LATE_EXIT_GRACE: Duration = Duration::seconds(60);
 const MAX_ENTRY_QUOTE_AGE: Duration = Duration::seconds(5);
 const MAX_ENTRY_QUOTE_LEAD: Duration = Duration::seconds(2);
 

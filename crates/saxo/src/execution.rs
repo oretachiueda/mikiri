@@ -30,9 +30,11 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 
 pub const NOT_SENT: &str = "Saxo request not sent";
-pub const UNVERIFIED_POSITION: &str = "Saxo position not verified";
+pub const CHANGE_UNCONFIRMED: &str = "Saxo stop change unconfirmed";
+const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const REJECTED: &str = "Saxo rejected order";
 
-async fn position_matches(
+pub async fn position_matches(
     http: &SaxoHttp,
     tokens: &mut TokenManager,
     account: AccountId,
@@ -141,7 +143,6 @@ impl SaxoExecutionClient {
             return Ok(());
         }
         let kill = self.config.kill_file.clone();
-        let account = self.core.account_id;
         let handle = tokio::runtime::Handle::try_current()?;
         let http = self.http.clone();
         let tokens = self.config.tokens.clone();
@@ -156,26 +157,9 @@ impl SaxoExecutionClient {
             let entry = params
                 .as_ref()
                 .and_then(|p| p.get_i64("entry_start").zip(p.get_i64("entry_end")));
-            let expected = params.as_ref().and_then(|p| p.get_i64("expected_net"));
             let result = {
                 let mut http = http.lock().await;
                 let mut tokens = tokens.lock().await;
-                if let Some(net) = expected
-                    && !matches!(
-                        position_matches(&http, &mut tokens, account, net).await,
-                        Ok(true)
-                    )
-                {
-                    for order in &orders {
-                        emitter.emit_order_rejected(
-                            order,
-                            UNVERIFIED_POSITION,
-                            get_atomic_clock_realtime().get_time_ns(),
-                            false,
-                        );
-                    }
-                    return;
-                }
                 // Forward entries must carry their original window even for an OTO list.
                 if kill.is_some() && reference.ends_with("-ENTRY-SIM") && entry.is_none() {
                     Err(HttpError::Blocked)
@@ -233,7 +217,7 @@ impl SaxoExecutionClient {
                     for order in &orders {
                         emitter.emit_order_rejected(
                             order,
-                            "Saxo rejected order",
+                            REJECTED,
                             get_atomic_clock_realtime().get_time_ns(),
                             false,
                         );
@@ -571,7 +555,8 @@ impl ExecutionClient for SaxoExecutionClient {
         match result {
             Ok(body) => self.submit(vec![order], body, cmd.params),
             Err(e) => {
-                self.emitter.emit_order_denied(&order, &e.to_string());
+                log::error!("Saxo order validation failed: {e}");
+                self.emitter.emit_order_denied(&order, NOT_SENT);
                 Ok(())
             }
         }
@@ -659,10 +644,62 @@ impl ExecutionClient for SaxoExecutionClient {
         let http = self.http.clone();
         let tokens = self.config.tokens.clone();
         let emitter = self.emitter.clone();
+        let tracked = self.tracked.clone();
+        let forward = self.config.kill_file.is_some();
         tokio::runtime::Handle::try_current()?.spawn(async move {
-            let result = http.lock().await.write(&mut *tokens.lock().await, Method::PATCH, "/trade/v2/orders", body.to_string().into(), &reference).await;
-            if matches!(result, Ok(WriteOutcome::Answered {status, ..}) if !(200..300).contains(&status) && status != 409) {
-                emitter.emit_order_modify_rejected(&order, Some(id), "Saxo rejected modification", get_atomic_clock_realtime().get_time_ns(), cmd.causation_id);
+            let key = order.client_order_id();
+            if forward && let Some(stop) = tracked.lock().await.get_mut(&key) {
+                stop.pending_change = Some(cmd.command_id);
+                // Retire only the local modify command. Leaving it inflight can
+                // make Nautilus synthesize a cancellation of the stop itself.
+                // Continue tracking the original order, including a late Changed.
+                let orders = tracked.clone();
+                let events = emitter.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(CHANGE_WAIT).await;
+                    if let Some(stop) = orders.lock().await.get_mut(&key)
+                        && stop.pending_change == Some(cmd.command_id)
+                    {
+                        stop.pending_change = None;
+                        events.emit_order_modify_denied(
+                            &stop.order,
+                            CHANGE_UNCONFIRMED,
+                            get_atomic_clock_realtime().get_time_ns(),
+                            Some(cmd.command_id),
+                        );
+                    }
+                });
+            }
+            let result = http
+                .lock()
+                .await
+                .write(
+                    &mut *tokens.lock().await,
+                    Method::PATCH,
+                    "/trade/v2/orders",
+                    body.to_string().into(),
+                    &reference,
+                )
+                .await;
+            let refused = matches!(result, Ok(WriteOutcome::Answered {status, ..})
+                if !(200..300).contains(&status) && !parse::ambiguous(status));
+            if result.is_err() || refused {
+                if forward {
+                    let mut orders = tracked.lock().await;
+                    let Some(stop) = orders.get_mut(&key) else {
+                        return;
+                    };
+                    if stop.pending_change.take() != Some(cmd.command_id) {
+                        return;
+                    }
+                }
+                emitter.emit_order_modify_rejected(
+                    &order,
+                    Some(id),
+                    "Saxo rejected modification",
+                    get_atomic_clock_realtime().get_time_ns(),
+                    cmd.causation_id,
+                );
             }
         });
         Ok(())
@@ -695,6 +732,8 @@ impl ExecutionClient for SaxoExecutionClient {
         let http = self.http.clone();
         let tokens = self.config.tokens.clone();
         let emitter = self.emitter.clone();
+        let tracked = self.tracked.clone();
+        let ids = self.order_ids.clone();
         let limit = cmd
             .params
             .as_ref()
@@ -729,6 +768,12 @@ impl ExecutionClient for SaxoExecutionClient {
                     Ok(WriteOutcome::Answered { status, .. })
                         if !(200..300).contains(&status) && !parse::ambiguous(status) =>
                     {
+                        // A refusal (including 404) can race the stop filling or
+                        // expiring. Only the tracker may publish a terminal event.
+                        tracker::poll(&http, &tokens, &tracked, &ids, &emitter).await;
+                        if !tracked.lock().await.contains_key(&order.client_order_id()) {
+                            return;
+                        }
                         emitter.emit_order_cancel_rejected(
                             &order,
                             Some(id),
@@ -1773,7 +1818,7 @@ mod tests {
     }
     #[tokio::test]
     async fn rejected_history_ends_tracking() {
-        let json = r#"{"Data":[{"ActivityTime":"2030-01-02T14:19:35Z","LogId":"9","OrderId":"42","Status":"Rejected"}]}"#;
+        let json = r#"{"Data":[{"ActivityTime":"2098-01-01T03:15:00+01:00","LogId":"9","OrderId":"42","Status":"Rejected","SubStatus":"Confirmed"}]}"#;
         let (client, mut events, _, task) = history_setup(vec![(200, json.into())]).await;
         track(
             &client,

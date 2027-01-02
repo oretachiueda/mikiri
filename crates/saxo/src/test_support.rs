@@ -53,12 +53,20 @@ pub async fn serve_status(
             let method = parts.next().expect("method");
             let path = parts.next().expect("path");
             let raw = req.split_once("\r\n\r\n").expect("headers").1;
-            let request = if raw.is_empty() {
+            let request = if raw.is_empty() || path == "/token" {
                 serde_json::Value::Null
             } else {
                 serde_json::from_str(raw).expect("order body")
             };
             let (status, body) = respond(method, path, request);
+            if status == 0 {
+                // Hold the connection open past the client timeout without blocking reads.
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+                    drop(stream);
+                });
+                continue;
+            }
             let body = body.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

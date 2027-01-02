@@ -80,6 +80,22 @@ pub enum Fate {
     Unknown,
 }
 
+// A request describes an intention. Only a confirmed state transition can
+// release protection or establish that a stop is live. Fills stand on their own.
+fn evidence(status: &str, sub_status: Option<&str>) -> bool {
+    !matches!(
+        status,
+        "Placed" | "Changed" | "Cancelled" | "Expired" | "DoneForDay" | "Rejected"
+    ) || sub_status == Some("Confirmed")
+}
+
+pub(crate) fn activity_evidence(row: &serde_json::Value) -> bool {
+    evidence(
+        row["Status"].as_str().unwrap_or_default(),
+        row["SubStatus"].as_str(),
+    )
+}
+
 pub fn fate(json: &str, order_id: &str) -> Fate {
     let Ok(activities) = serde_json::from_str::<wire::Activities>(json) else {
         return Fate::Unknown;
@@ -95,7 +111,7 @@ pub fn fate(json: &str, order_id: &str) -> Fate {
     for activity in activities
         .data
         .into_iter()
-        .filter(|a| a.order_id == order_id)
+        .filter(|a| a.order_id == order_id && evidence(&a.status, a.sub_status.as_deref()))
     {
         let Ok(timestamp) = time::OffsetDateTime::parse(
             &activity.activity_time,

@@ -240,7 +240,7 @@ impl<'a> Journal<'a> {
             forbidden_hashes,
         }
     }
-    pub(crate) fn plan(&self) -> &Plan {
+    pub fn plan(&self) -> &Plan {
         self.plan
     }
     pub(crate) fn environment(&self) -> Environment {

@@ -29,6 +29,7 @@ pub(crate) struct Activity {
     pub log_id: String,
     pub order_id: String,
     pub status: String,
+    pub sub_status: Option<String>,
     pub filled_amount: Option<f64>,
     pub average_price: Option<f64>,
 }

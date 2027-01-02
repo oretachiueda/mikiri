@@ -367,8 +367,13 @@ async fn check(
             .map_err(|e| (1, format!("strategy registration failed: {e:#}")))?;
     }
     if args.command == Command::Forward {
-        let forward = forward_strategy::Forward::new(args, handle.clone(), strategy_result.clone())
-            .map_err(|e| (1, format!("forward setup failed: {e:#}")))?;
+        let forward = forward_strategy::Forward::new(
+            args,
+            handle.clone(),
+            strategy_result.clone(),
+            tokens.clone(),
+        )
+        .map_err(|e| (1, format!("forward setup failed: {e:#}")))?;
         node.add_strategy(forward)
             .map_err(|e| (1, format!("forward registration failed: {e:#}")))?;
     }
@@ -438,12 +443,26 @@ async fn check(
     balance_task.abort();
     let currency = balance.lock().await.clone();
     if is_forward {
-        result.map_err(|e| (6, format!("Human: forward node failed: {e:#}")))?;
+        let cache = node.kernel().cache();
+        let cache = cache.borrow();
+        let orders = cache.orders_open_count(None, None, None, None, None);
+        let net = cache
+            .positions_open(None, None, None, None, None)
+            .iter()
+            .map(|p| p.signed_qty)
+            .reduce(|a, b| a + b)
+            .map_or_else(|| "0".to_owned(), |n| n.normalize().to_string());
+        let snapshot = format!("open_orders={orders} position_net={net}");
+        result.map_err(|e| (6, format!("Human: forward node failed: {e:#} {snapshot}")))?;
         let code = *strategy_result
             .lock()
             .map_err(|_| (1, "forward result unavailable".to_owned()))?;
         return match code {
             Some(0) => Ok(()),
+            Some(6) => Err((
+                6,
+                format!("Human: forward stopped, check broker now {snapshot}"),
+            )),
             Some(code) => Err((code, "forward stopped".into())),
             None => Err((1, "forward stopped without final state".into())),
         };

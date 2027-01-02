@@ -302,6 +302,13 @@ pub struct Login {
     refresh_failing: bool,
 }
 impl TokenManager {
+    #[cfg(feature = "test-support")]
+    pub fn expiring_for_tests(base: String, expires: Instant) -> Self {
+        let mut login = Login::for_tests("synthetic");
+        login.tokens.access_until = expires;
+        login.base = base;
+        Self::Local(Box::new(login))
+    }
     #[cfg(test)]
     pub(crate) fn expired_for_test(base: String) -> Self {
         let mut login = Login::for_tests("synthetic");
