@@ -178,6 +178,14 @@ cargo test -p saxo-node --locked forward_frozen_server_quote -- --nocapture
 cargo test -p saxo-node --locked forward_export_sample -- --ignored --nocapture
 ```
 
+For order safety checks use the loopback broker and synthetic windows. A late exit gets 60 seconds from its declaration. A rejection can only retry after a fresh position match. An ambiguous POST or DELETE waits for order activity. A cancellation row reserves its attempts, with retries only before a DELETE could have reached the broker. A stop still unconfirmed 15 seconds after the entry fill produces one alert. If unresolved at exit, expect `Human` and code 6. Reaching `--until` with an open position also requires a human. An entry cannot pass the final HTTP guard outside its window or with a kill file present.
+
+```bash
+cargo nextest run --locked -p saxo-node -p saxo -p forward --success-output immediate -E 'test(order_path_) | test(regression_) | test(kill_file_during_token_wait) | test(closing_risk_never_exceeds_open_units)'
+```
+
+Expect one POST for the slow late close. An accepted exit with a 503 response has two POSTs including entry. A rejected exit followed by a fill has three including entry. A stop filling during an ambiguous cancel has no market exit. Zero-fill entries have one DELETE. Partial entries with unverified protection, a position mismatch, exhausted exits and an unconfirmed stop return 6.
+
 The ignored test writes the two-leg synthetic journal to `/tmp/r82-5c-sample.jsonl`.
 
 ## Gotchas

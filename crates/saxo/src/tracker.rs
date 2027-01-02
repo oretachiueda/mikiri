@@ -195,6 +195,26 @@ pub(crate) async fn poll(
             } else {
                 None
             };
+            // A reference or an intermediate activity alone is not proof
+            // that a protective stop is working.
+            if fill.is_none()
+                && !matches!(
+                    row["Status"].as_str(),
+                    Some(
+                        "Placed"
+                            | "Changed"
+                            | "Fill"
+                            | "PartialFill"
+                            | "FinalFill"
+                            | "Cancelled"
+                            | "Expired"
+                            | "DoneForDay"
+                            | "Rejected"
+                    )
+                )
+            {
+                continue;
+            }
             if !tracked.accepted {
                 emitter.emit_order_accepted(&tracked.order, venue, time);
                 tracked.accepted = true;
@@ -418,6 +438,27 @@ mod tests {
         partial["ActivityTime"] = "2030-01-02T14:19:35.849Z".into();
         rows.insert(1, partial);
         value
+    }
+    #[tokio::test]
+    async fn pending_activity_does_not_confirm_protective_stop() {
+        let mut value = fixture();
+        let rows = value["Data"].as_array_mut().expect("data");
+        rows.truncate(1);
+        rows[0]["Status"] = "Pending".into();
+        let (events, retained) = run_history(value, true).await;
+        assert!(retained && events.is_empty());
+    }
+    #[tokio::test]
+    async fn unfamiliar_activity_cannot_hide_a_fill_before_cancellation() {
+        let mut value = partial_then_final();
+        value["Data"][1]["Status"] = "Pending".into();
+        let last = &mut value["Data"][2];
+        last["Status"] = "Cancelled".into();
+        last.as_object_mut().expect("last").remove("FilledAmount");
+        let (events, retained) = run_history(value, true).await;
+        assert!(!retained);
+        assert!(matches!(&events[1],OrderEventAny::Filled(e) if e.last_qty==Quantity::from(400)));
+        assert!(matches!(&events[2], OrderEventAny::Canceled(_)));
     }
     #[tokio::test]
     async fn partial_fill_then_final_books_only_increments() {

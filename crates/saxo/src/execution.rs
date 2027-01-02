@@ -1,7 +1,7 @@
 use crate::{
     auth::TokenManager,
     config::SaxoExecutionClientConfig,
-    http::{SaxoHttp, WriteOutcome},
+    http::{HttpError, SaxoHttp, WriteGuard, WriteOutcome},
     parse, reports,
     request::{self, Side},
     tracker::{self, Orders, Tracked},
@@ -28,6 +28,23 @@ use nautilus_model::{
 use nautilus_network::http::Method;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
+
+pub const NOT_SENT: &str = "Saxo request not sent";
+pub const UNVERIFIED_POSITION: &str = "Saxo position not verified";
+
+async fn position_matches(
+    http: &SaxoHttp,
+    tokens: &mut TokenManager,
+    account: AccountId,
+    expected: i64,
+) -> anyhow::Result<bool> {
+    let reply = http.get(tokens, "/port/v1/positions/me").await?;
+    anyhow::ensure!(reply.status == 200, "position lookup failed");
+    let value = serde_json::from_slice::<serde_json::Value>(&reply.body)?;
+    anyhow::ensure!(value.get("__next").is_none(), "incomplete position lookup");
+    let report = reports::positions(&value, account, get_atomic_clock_realtime().get_time_ns())?;
+    Ok(report.signed_decimal_qty == expected.into())
+}
 
 pub struct SaxoExecutionClient {
     core: ExecutionClientCore,
@@ -111,8 +128,20 @@ impl SaxoExecutionClient {
         );
         Ok((side, q as u64))
     }
-    fn submit(&self, orders: Vec<OrderAny>, body: serde_json::Value) -> anyhow::Result<()> {
-        anyhow::ensure!(self.core.is_connected(), "client is not connected");
+    fn submit(
+        &self,
+        orders: Vec<OrderAny>,
+        body: serde_json::Value,
+        params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        if !self.core.is_connected() {
+            for order in &orders {
+                self.emitter.emit_order_denied(order, NOT_SENT);
+            }
+            return Ok(());
+        }
+        let kill = self.config.kill_file.clone();
+        let account = self.core.account_id;
         let handle = tokio::runtime::Handle::try_current()?;
         let http = self.http.clone();
         let tokens = self.config.tokens.clone();
@@ -124,17 +153,53 @@ impl SaxoExecutionClient {
             for order in &orders {
                 emitter.emit_order_submitted(order);
             }
-            let result = http
-                .lock()
-                .await
-                .write(
-                    &mut *tokens.lock().await,
-                    Method::POST,
-                    "/trade/v2/orders",
-                    body.to_string().into(),
-                    &reference,
-                )
-                .await;
+            let entry = params
+                .as_ref()
+                .and_then(|p| p.get_i64("entry_start").zip(p.get_i64("entry_end")));
+            let expected = params.as_ref().and_then(|p| p.get_i64("expected_net"));
+            let result = {
+                let mut http = http.lock().await;
+                let mut tokens = tokens.lock().await;
+                if let Some(net) = expected
+                    && !matches!(
+                        position_matches(&http, &mut tokens, account, net).await,
+                        Ok(true)
+                    )
+                {
+                    for order in &orders {
+                        emitter.emit_order_rejected(
+                            order,
+                            UNVERIFIED_POSITION,
+                            get_atomic_clock_realtime().get_time_ns(),
+                            false,
+                        );
+                    }
+                    return;
+                }
+                // Forward entries must carry their original window even for an OTO list.
+                if kill.is_some() && reference.ends_with("-ENTRY-SIM") && entry.is_none() {
+                    Err(HttpError::Blocked)
+                } else {
+                    http.write_checked(
+                        &mut tokens,
+                        Method::POST,
+                        "/trade/v2/orders",
+                        body.to_string().into(),
+                        &reference,
+                        WriteGuard {
+                            kill: kill.as_deref(),
+                            entry,
+                        },
+                    )
+                    .await
+                }
+            };
+            let result = match result {
+                Ok(WriteOutcome::Answered { status, .. }) if parse::ambiguous(status) => {
+                    Ok(WriteOutcome::Unknown)
+                }
+                other => other,
+            };
             match result {
                 Ok(WriteOutcome::Answered { status, body }) if (200..300).contains(&status) => {
                     let parsed = std::str::from_utf8(&body)
@@ -158,13 +223,13 @@ impl SaxoExecutionClient {
                         map.insert(order.client_order_id(), Tracked::new(order, id));
                     }
                 }
-                Ok(WriteOutcome::Unknown) | Ok(WriteOutcome::Answered { status: 409, .. }) => {
+                Ok(WriteOutcome::Unknown) => {
                     let mut map = tracked.lock().await;
                     for order in orders {
                         map.insert(order.client_order_id(), Tracked::new(order, None));
                     }
                 }
-                Ok(WriteOutcome::Answered { status, .. }) if status != 409 => {
+                Ok(WriteOutcome::Answered { .. }) => {
                     for order in &orders {
                         emitter.emit_order_rejected(
                             order,
@@ -179,13 +244,12 @@ impl SaxoExecutionClient {
                     for order in &orders {
                         emitter.emit_order_rejected(
                             order,
-                            "Saxo request could not be sent",
+                            NOT_SENT,
                             get_atomic_clock_realtime().get_time_ns(),
                             false,
                         );
                     }
                 }
-                _ => {}
             }
         });
         Ok(())
@@ -505,7 +569,7 @@ impl ExecutionClient for SaxoExecutionClient {
             })
         })();
         match result {
-            Ok(body) => self.submit(vec![order], body),
+            Ok(body) => self.submit(vec![order], body, cmd.params),
             Err(e) => {
                 self.emitter.emit_order_denied(&order, &e.to_string());
                 Ok(())
@@ -543,7 +607,7 @@ impl ExecutionClient for SaxoExecutionClient {
             )?)
         })();
         match result {
-            Ok(body) => self.submit(orders, body),
+            Ok(body) => self.submit(orders, body, cmd.params),
             Err(e) => {
                 for order in &orders {
                     self.emitter.emit_order_denied(order, &e.to_string());
@@ -631,11 +695,60 @@ impl ExecutionClient for SaxoExecutionClient {
         let http = self.http.clone();
         let tokens = self.config.tokens.clone();
         let emitter = self.emitter.clone();
+        let limit = cmd
+            .params
+            .as_ref()
+            .and_then(|p| p.get_u64("cancel_limit"))
+            .unwrap_or(1);
+        let kill = self.config.kill_file.clone();
         tokio::runtime::Handle::try_current()?.spawn(async move {
-            let result = http.lock().await.write(&mut *tokens.lock().await, Method::DELETE, &path, bytes::Bytes::new(), &reference).await;
-            if matches!(result, Ok(WriteOutcome::Answered {status, ..}) if !(200..300).contains(&status) && status != 409) {
-                emitter.emit_order_cancel_rejected(&order, Some(id), "Saxo rejected cancellation", get_atomic_clock_realtime().get_time_ns(), cmd.causation_id);
+            // One durable cancellation reserves this entire budget. Only failures
+            // before dispatch can consume another attempt. Never replay a DELETE.
+            for attempt in 0..limit {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                let result = http
+                    .lock()
+                    .await
+                    .write_checked(
+                        &mut *tokens.lock().await,
+                        Method::DELETE,
+                        &path,
+                        bytes::Bytes::new(),
+                        &reference,
+                        WriteGuard {
+                            kill: kill.as_deref(),
+                            entry: None,
+                        },
+                    )
+                    .await;
+                match result {
+                    Err(HttpError::Blocked) => break,
+                    Err(_) => continue,
+                    Ok(WriteOutcome::Answered { status, .. })
+                        if !(200..300).contains(&status) && !parse::ambiguous(status) =>
+                    {
+                        emitter.emit_order_cancel_rejected(
+                            &order,
+                            Some(id),
+                            "Saxo rejected cancellation",
+                            get_atomic_clock_realtime().get_time_ns(),
+                            cmd.causation_id,
+                        );
+                    }
+                    // Even a successful response needs terminal order activity.
+                    Ok(_) => {}
+                }
+                return;
             }
+            emitter.emit_order_cancel_rejected(
+                &order,
+                Some(id),
+                "Saxo cancellation not sent",
+                get_atomic_clock_realtime().get_time_ns(),
+                cmd.causation_id,
+            );
         });
         Ok(())
     }
@@ -682,6 +795,7 @@ mod tests {
         );
         core.set_connected();
         let config = SaxoExecutionClientConfig {
+            kill_file: None,
             recovery_references: Default::default(),
             env: Env::Sim,
             account_key: "test-key".into(),
@@ -996,6 +1110,140 @@ mod tests {
         );
         task.abort();
     }
+
+    #[tokio::test]
+    async fn regression_ambiguous_post_stays_tracked() {
+        for status in [503, 408, 500] {
+            let (client, mut events, mut requests, task) =
+                history_setup(vec![(status, String::new())]).await;
+            client.core.set_connected();
+            let o = order(OrderType::Market, "unknown-1", OrderSide::Buy);
+            let key = o.client_order_id();
+            client
+                .submit(vec![o], serde_json::json!({}), None)
+                .expect("submit");
+            assert!(matches!(
+                event(&mut events).await,
+                ExecutionEvent::Order(OrderEventAny::Submitted(_))
+            ));
+            assert!(request_path(&mut requests).await.starts_with("POST"));
+            timeout(Duration::from_secs(1), async {
+                while !client.tracked.lock().await.contains_key(&key) {
+                    assert!(
+                        events.try_recv().is_err(),
+                        "ambiguous POST produced terminal event"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("tracked");
+            task.abort();
+        }
+    }
+    #[tokio::test]
+    async fn regression_entry_window_ends_during_token_wait() {
+        entry_blocked_during_wait(false).await;
+    }
+    #[tokio::test]
+    async fn kill_file_during_token_wait_stops_entry() {
+        entry_blocked_during_wait(true).await;
+    }
+    async fn entry_blocked_during_wait(killed: bool) {
+        let dir = tempfile::tempdir().expect("workspace");
+        let kill = dir.path().join("kill");
+        let (mut client, cache, mut events, mut requests, task) = setup(OK, false).await;
+        client.config.kill_file = Some(kill.clone());
+        let o = order(OrderType::Market, "A-20980101-ENTRY-SIM", OrderSide::Buy);
+        cache
+            .borrow_mut()
+            .add_order(o.clone(), None, None, false)
+            .expect("cache");
+        let mut cmd = SubmitOrder::from_order(
+            &o,
+            client.core.trader_id,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+        );
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        cmd.params = Some(Params::new(
+            [
+                ("entry_start".into(), (now - 5).into()),
+                (
+                    "entry_end".into(),
+                    (now + if killed { 90 } else { 1 }).into(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let held = client.config.tokens.lock().await;
+        client.submit_order(cmd).expect("submit");
+        assert!(matches!(
+            event(&mut events).await,
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+        if killed {
+            std::fs::write(kill, "").expect("kill");
+        } else {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        drop(held);
+        assert!(
+            timeout(Duration::from_millis(200), requests.recv())
+                .await
+                .is_err(),
+            "entry escaped"
+        );
+        assert!(matches!(
+            event(&mut events).await,
+            ExecutionEvent::Order(OrderEventAny::Rejected(e)) if e.reason.as_str()==NOT_SENT
+        ));
+        task.abort();
+    }
+    #[tokio::test]
+    async fn regression_unsent_cancel_retries_after_token_failure() {
+        let (client, cache, mut events, mut requests, task) = setup(OK, false).await;
+        let o = order(OrderType::StopMarket, "stop-2", OrderSide::Sell);
+        cache
+            .borrow_mut()
+            .add_order(o.clone(), None, None, false)
+            .expect("cache");
+        let cmd = CancelOrder::new(
+            client.core.trader_id,
+            None,
+            o.strategy_id(),
+            o.instrument_id(),
+            o.client_order_id(),
+            Some(VenueOrderId::from("123")),
+            UUID4::new(),
+            0.into(),
+            Some(Params::new(
+                [("cancel_limit".into(), 2.into())].into_iter().collect(),
+            )),
+            None,
+        );
+        // Drop the first refresh socket without a response. No DELETE can
+        // have left the client when its bearer grant cannot be obtained.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        *client.config.tokens.lock().await = TokenManager::expired_for_test(base);
+        client.cancel_order(cmd).expect("cancel");
+        let (socket, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("refresh")
+            .expect("socket");
+        drop(socket);
+        drop(listener);
+        *client.config.tokens.lock().await = TokenManager::test_token();
+        assert!(request(&mut requests).await.starts_with("DELETE "));
+        assert!(events.try_recv().is_err());
+        task.abort();
+    }
     #[tokio::test]
     async fn conflict_and_timeout_do_not_retry_or_emit_terminal_event() {
         for (response, hang) in [
@@ -1125,6 +1373,7 @@ mod tests {
             cache,
         );
         let config = SaxoExecutionClientConfig {
+            kill_file: None,
             recovery_references: Default::default(),
             env: Env::Sim,
             account_key: "test-key".into(),
@@ -1340,7 +1589,7 @@ mod tests {
         client.core.set_connected();
         let order = order(OrderType::Market, "r79-S1-E", OrderSide::Buy);
         let body = request::market("test-key", Side::Buy, 1000, "r79-S1-E").expect("body");
-        client.submit(vec![order], body).expect("submit");
+        client.submit(vec![order], body, None).expect("submit");
         assert!(matches!(
             event(&mut events).await,
             ExecutionEvent::Order(OrderEventAny::Submitted(_))

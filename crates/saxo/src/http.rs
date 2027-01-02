@@ -15,6 +15,8 @@ pub enum HttpError {
     InvalidRequest,
     #[error("authentication failed")]
     Authentication,
+    #[error("write blocked by kill switch or entry window")]
+    Blocked,
     #[error("transport failed")]
     Transport,
 }
@@ -52,6 +54,11 @@ impl fmt::Debug for WriteOutcome {
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteGuard<'a> {
+    pub kill: Option<&'a std::path::Path>,
+    pub entry: Option<(i64, i64)>,
+}
 pub struct SaxoHttp {
     client: HttpClient,
     base: String,
@@ -119,6 +126,28 @@ impl SaxoHttp {
         body: Bytes,
         request_id: &str,
     ) -> Result<WriteOutcome, HttpError> {
+        self.write_checked(
+            tokens,
+            method,
+            path,
+            body,
+            request_id,
+            WriteGuard::default(),
+        )
+        .await
+    }
+
+    /// Only pre-dispatch failures return Err. A transport error cannot prove
+    /// whether the server received the request.
+    pub(crate) async fn write_checked(
+        &mut self,
+        tokens: &mut TokenManager,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        request_id: &str,
+        guard: WriteGuard<'_>,
+    ) -> Result<WriteOutcome, HttpError> {
         if !valid_path(path)
             || !allowed(&method, path)
             || request_id.is_empty()
@@ -141,6 +170,16 @@ impl SaxoHttp {
             ("x-request-id".to_owned(), request_id.to_owned()),
             ("content-type".to_owned(), "application/json".to_owned()),
         ]);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if guard
+            .kill
+            .is_some_and(|path| path.try_exists().unwrap_or(true))
+            || guard
+                .entry
+                .is_some_and(|(start, end)| !(start..end).contains(&now))
+        {
+            return Err(HttpError::Blocked);
+        }
         let response = self
             .client
             .request(

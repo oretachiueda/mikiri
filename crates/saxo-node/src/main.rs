@@ -326,6 +326,7 @@ async fn check(
     let routing = RoutingConfig::builder().default(true).build();
     let mut execution = SaxoExecutionClientConfig::new(Env::Sim, account.0, tokens.clone());
     if args.command == Command::Forward {
+        execution.kill_file = Some(args.kill.clone());
         execution.recovery_references = forward_strategy::recovery_references(args)
             .map_err(|e| (6, format!("forward recovery setup: {e:#}")))?;
     }

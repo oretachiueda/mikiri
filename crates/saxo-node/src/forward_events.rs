@@ -19,6 +19,7 @@ pub enum Event {
     Canceled,
     Expired,
     Rejected,
+    NotSent,
 }
 #[derive(Debug)]
 pub struct OrderLifecycle {
@@ -64,11 +65,18 @@ impl OrderLifecycle {
                 self.finish_or_record_empty(journal, Terminal::Canceled, "canceled")?
             }
             Event::Expired => self.finish_or_record_empty(journal, Terminal::Expired, "expired")?,
-            Event::Rejected => {
+            Event::Rejected | Event::NotSent => {
                 if self.filled_units() > 0 {
                     self.finish(journal, Terminal::Canceled)?;
                 } else {
-                    self.record_empty(journal, "rejected")?;
+                    self.record_empty(
+                        journal,
+                        if matches!(event, Event::NotSent) {
+                            "not_sent"
+                        } else {
+                            "rejected"
+                        },
+                    )?;
                     self.state = State::Refused;
                 }
             }

@@ -23,6 +23,7 @@ pub struct Order {
     pub event_date: Date,
     pub key: String,
     pub kind: Kind,
+    pub recorded_at: OffsetDateTime,
     pub state: OrderState,
     pub filled_units: i64,
 }
@@ -42,6 +43,7 @@ pub struct Position {
     pub bid_milli: i64,
 }
 
+const LATE_EXIT_GRACE: Duration = Duration::seconds(60);
 const MAX_ENTRY_QUOTE_AGE: Duration = Duration::seconds(5);
 const MAX_ENTRY_QUOTE_LEAD: Duration = Duration::seconds(2);
 
@@ -221,8 +223,14 @@ fn stop_decision(
     }
     let late = now.date() > stop.event_date
         || (now.date() == stop.event_date && now.time() >= leg.exit.end);
+    let exit_due = now.date() > stop.event_date
+        || (now.date() == stop.event_date && now.time() >= leg.exit.start);
     if stop.state == OrderState::Unknown {
-        return if late { Action::Human } else { Action::Wait };
+        return if exit_due {
+            Action::Human
+        } else {
+            Action::Wait
+        };
     }
     let cancel = input
         .cancellations
@@ -237,8 +245,6 @@ fn stop_decision(
         }
     }
     let blackout = now.time() >= plan.blackout.start && now.time() < plan.blackout.end;
-    let exit_due = now.date() > stop.event_date
-        || (now.date() == stop.event_date && now.time() >= leg.exit.start);
     if now.date() < stop.event_date {
         return Action::Human;
     }
@@ -288,9 +294,8 @@ fn stop_decision(
     if (!exit_due && stop.state != OrderState::Refused) || blackout {
         return Action::Wait;
     }
-    if stop.state != OrderState::Refused && cancel.is_none_or(|c| c.state != OrderState::Done) {
-        return Action::Human;
-    }
+    // Done is a terminal broker activity (including unsolicited cancellation).
+    // A missing order or a pending DELETE is never evidence of cancellation.
     let relevant: Vec<_> = input
         .orders
         .iter()
@@ -301,9 +306,6 @@ fn stop_decision(
         .any(|o| matches!(o.state, OrderState::Working | OrderState::Unknown))
     {
         return Action::Wait;
-    }
-    if relevant.iter().any(|o| o.state == OrderState::Refused) {
-        return Action::Human;
     }
     if relevant.len() >= leg.order_limits.exit.min(3) as usize {
         return Action::Human;
@@ -339,9 +341,17 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
     }
     let same_leg = input.orders.iter().filter(|o| o.leg == leg.name);
     if same_leg.clone().any(|o| {
-        o.state == OrderState::Unknown
-            && (now.date() > o.event_date
-                || (now.date() == o.event_date && now.time() >= leg.exit.end))
+        let end = o
+            .event_date
+            .with_time(leg.exit.end)
+            .assume_offset(plan.utc_offset);
+        match (o.kind, o.state) {
+            (Kind::Exit, OrderState::Unknown | OrderState::Working) if o.recorded_at >= end => {
+                now < o.recorded_at || now - o.recorded_at >= LATE_EXIT_GRACE
+            }
+            (_, OrderState::Unknown) | (Kind::Exit, OrderState::Working) => now >= end,
+            _ => false,
+        }
     }) {
         return Action::Human;
     }
@@ -356,7 +366,6 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
     }
     if let Some(order) = working.first() {
         if order.kind != Kind::Entry
-            || order.filled_units <= 0
             || (now.date() == order.event_date && now.time() < leg.entry.end)
         {
             return Action::Wait;
@@ -370,7 +379,13 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
             .filter(|c| c.leg == leg.name && c.event_date == order.event_date)
             .collect();
         if let Some(cancel) = cancels.iter().find(|c| c.order_key == order.key) {
-            return if cancel.state == OrderState::Refused {
+            return if cancel.state == OrderState::Refused
+                || now
+                    >= order
+                        .event_date
+                        .with_time(leg.exit.end)
+                        .assume_offset(plan.utc_offset)
+            {
                 Action::Human
             } else {
                 Action::Wait
@@ -432,9 +447,6 @@ pub fn next(plan: &Plan, input: &Input<'_>) -> Action {
             .orders
             .iter()
             .filter(|o| o.leg == leg.name && o.event_date == p.event_date && o.kind == Kind::Exit);
-        if relevant.clone().any(|o| o.state == OrderState::Refused) {
-            return Action::Human;
-        }
         let count = relevant.count();
         if count >= leg.order_limits.exit.min(3) as usize {
             return Action::Human;
@@ -613,6 +625,7 @@ mod tests {
             event_date: now.date(),
             key: key.into(),
             kind,
+            recorded_at: now,
             state,
             filled_units,
         }
@@ -769,6 +782,38 @@ mod tests {
         assert_eq!(next(&plan, &i), Action::Wait);
         i.now += Duration::hours(2);
         assert_eq!(next(&plan, &i), Action::Human);
+    }
+
+    #[test]
+    fn regression_refused_exit_uses_next_key_and_residual() {
+        let (plan, now) = setup();
+        let mut i = input(now + Duration::hours(1));
+        let positions = [position(now, 30)];
+        let orders = [order(
+            now,
+            Kind::Exit,
+            OrderState::Refused,
+            "A-20980101-EXIT-SIM-1",
+            0,
+        )];
+        i.positions = &positions;
+        i.orders = &orders;
+        assert!(
+            matches!(next(&plan,&i),Action::Submit{kind:Kind::Exit,key,units:30,..} if key.ends_with("SIM-2"))
+        );
+    }
+    #[test]
+    fn regression_zero_fill_cancel_at_entry_end() {
+        let (plan, now) = setup();
+        let mut i = input(now + Duration::minutes(5));
+        let orders = [order(now, Kind::Entry, OrderState::Working, "entry", 0)];
+        i.orders = &orders;
+        assert_eq!(
+            next(&plan, &i),
+            Action::Cancel {
+                key: "entry".into()
+            }
+        );
     }
     #[test]
     fn test_partial_entry() {
@@ -1006,6 +1051,7 @@ mod stop_tests {
             event_date: now.date(),
             key: "order".into(),
             kind,
+            recorded_at: now,
             state,
             filled_units: filled,
         }
@@ -1194,6 +1240,18 @@ mod stop_tests {
             }
         ));
     }
+
+    #[test]
+    fn regression_unconfirmed_stop_escalates_at_exit_start() {
+        let (plan, now) = setup();
+        let mut i = input(now + Duration::minutes(55));
+        let positions = [position(now, -100)];
+        let mut st = stop(now);
+        st.state = OrderState::Unknown;
+        i.positions = &positions;
+        i.stop = Some(&st);
+        assert_eq!(next(&plan, &i), Action::Human);
+    }
     #[test]
     fn test_t14_stop_timeout_no_double_buy() {
         let (plan, now) = setup();
@@ -1203,7 +1261,7 @@ mod stop_tests {
         let mut i = input(now + Duration::hours(1));
         i.positions = &p;
         i.stop = Some(&st);
-        assert_eq!(next(&plan, &i), Action::Wait);
+        assert_eq!(next(&plan, &i), Action::Human);
         i.now += Duration::minutes(10);
         assert_eq!(next(&plan, &i), Action::Human);
     }
@@ -1247,7 +1305,9 @@ mod stop_tests {
         i.stop = Some(&st);
         let rejected = [order(now, Kind::Exit, OrderState::Refused, 0)];
         i.orders = &rejected;
-        assert_eq!(next(&plan, &i), Action::Human);
+        assert!(
+            matches!(next(&plan, &i), Action::Submit { key, units: 100, .. } if key.ends_with("SIM-3"))
+        );
     }
     #[test]
     fn test_grok_b2_4_halt_with_open_other() {
@@ -1356,8 +1416,9 @@ mod stop_tests {
         assert_eq!(next(&plan, &i), Action::Human);
     }
     #[test]
-    fn test_grok_d_2_stop_refusal_returns_needs_human() {
-        let (plan, now) = setup();
+    fn test_grok_d_2_stop_refusal_exhausted_returns_needs_human() {
+        let (mut plan, now) = setup();
+        plan.legs[0].order_limits.exit = 1;
         let p = [position(now, -100)];
         let mut st = stop(now);
         st.state = OrderState::Refused;
@@ -1511,7 +1572,7 @@ mod properties {
                 if let Action::Submit { key, units, .. } = action {
                     prop_assert!(orders.len() < plan.legs[0].order_limits.exit as usize);
                     let actual = fill.min(units); remaining -= actual; sold += actual;
-                    orders.push(Order {leg:"A".into(), event_date:now.date(), key, kind:Kind::Exit,state:OrderState::Done,filled_units:actual});
+                    orders.push(Order {leg:"A".into(), event_date:now.date(), key, kind:Kind::Exit,recorded_at:now,state:OrderState::Done,filled_units:actual});
                 } else { break; }
             }
             prop_assert!(orders.len() <= plan.legs[0].order_limits.exit as usize);
@@ -1521,13 +1582,13 @@ mod properties {
             let (plan, now) = setup(); let p=[Position {leg:"A".into(),event_date:now.date(),units:-100,entry_milli:1000,bid_milli:1000}];
             let st=StopSnapshot {key:"s".into(),event_date:now.date(),state:OrderState::Refused,quantity:100,filled_units:0,fill_price_milli:None,trigger_milli:1020,entry_filled_units:100,exit_filled_units:0,move_state:MoveState::Done};
             let mut orders=Vec::new();
-            for _ in 0..steps { let action=next(&plan,&input(now-Duration::minutes(135)+Duration::minutes(minutes),&orders,&p,Some(&st))); prop_assert!(!matches!(action, Action::Submit{..}|Action::Open{..}|Action::Cancel{..}|Action::CancelStop{..}|Action::MoveStop{..}), "request in blackout"); if let Action::Submit{key,..}=action { orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Exit,state:OrderState::Done,filled_units:0}); } }
+            for _ in 0..steps { let action=next(&plan,&input(now-Duration::minutes(135)+Duration::minutes(minutes),&orders,&p,Some(&st))); prop_assert!(!matches!(action, Action::Submit{..}|Action::Open{..}|Action::Cancel{..}|Action::CancelStop{..}|Action::MoveStop{..}), "request in blackout"); if let Action::Submit{key,..}=action { orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Exit,recorded_at:now,state:OrderState::Done,filled_units:0}); } }
         }
         #[test]
         fn entry_size_is_capped_across_restart(ask in 10_i64..200_000, capital_loss in 0_i64..900_000) {
             let (plan,now)=setup(); let mut orders=Vec::new();
             for _ in 0..4 { let mut i=input(now,&orders,&[],None); i.quote=Some(quote(now, ask - 1, ask)); i.realized_milli = -capital_loss;
-                if let Action::Open{key,units,..}=next(&plan,&i) { prop_assert!(units<=plan.sizing.unit_cap && units<=plan.sizing.absolute_cap); orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Entry,state:OrderState::Done,filled_units:units}); } }
+                if let Action::Open{key,units,..}=next(&plan,&i) { prop_assert!(units<=plan.sizing.unit_cap && units<=plan.sizing.absolute_cap); orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Entry,recorded_at:now,state:OrderState::Done,filled_units:units}); } }
             prop_assert!(orders.len()<=1);
         }
         #[test]
@@ -1537,7 +1598,7 @@ mod properties {
                 let remaining=100-stop_fill-closed; if remaining==0 { break; }
                 let p=[Position{leg:"A".into(),event_date:now.date(),units:-remaining,entry_milli:1000,bid_milli:1000}];
                 let st=StopSnapshot{key:"s".into(),event_date:now.date(),state:OrderState::Refused,quantity:100,filled_units:stop_fill,fill_price_milli:Some(1020),trigger_milli:1020,entry_filled_units:100,exit_filled_units:closed,move_state:MoveState::Done};
-                if let Action::Submit{key,units,..}=next(&plan,&input(now,&orders,&p,Some(&st))) { prop_assert!(stop_fill+closed+units<=100); let actual=fill.min(units); closed+=actual; orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Exit,state:OrderState::Done,filled_units:actual}); } else { break; }
+                if let Action::Submit{key,units,..}=next(&plan,&input(now,&orders,&p,Some(&st))) { prop_assert!(stop_fill+closed+units<=100); let actual=fill.min(units); closed+=actual; orders.push(Order{leg:"A".into(),event_date:now.date(),key,kind:Kind::Exit,recorded_at:now,state:OrderState::Done,filled_units:actual}); } else { break; }
             }
             prop_assert!(stop_fill+closed<=100);
         }

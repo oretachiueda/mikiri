@@ -13,6 +13,12 @@ pub(crate) fn fixture(s: &str) -> serde_json::Value {
 pub async fn serve(
     mut respond: impl FnMut(&str, &str, serde_json::Value) -> serde_json::Value + Send + 'static,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    serve_status(move |m, p, b| (200, respond(m, p, b))).await
+}
+
+pub async fn serve_status(
+    mut respond: impl FnMut(&str, &str, serde_json::Value) -> (u16, serde_json::Value) + Send + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let task = tokio::spawn(async move {
@@ -52,10 +58,10 @@ pub async fn serve(
             } else {
                 serde_json::from_str(raw).expect("order body")
             };
-            let body = respond(method, path, request);
+            let (status, body) = respond(method, path, request);
             let body = body.to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.expect("write");

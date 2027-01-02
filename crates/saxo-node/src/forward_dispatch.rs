@@ -13,13 +13,17 @@ pub trait Sink {
     fn modify_stop(&mut self, key: ClientOrderId, trigger: Price) -> anyhow::Result<()>;
     fn cancel(&mut self, key: ClientOrderId) -> anyhow::Result<()>;
 }
-pub struct NautilusSink<'a, S>(pub &'a mut S);
+pub struct NautilusSink<'a, S>(pub &'a mut S, pub Option<nautilus_core::Params>);
 impl<S: Strategy + StrategyNative> Sink for NautilusSink<'_, S> {
     fn submit(&mut self, mut orders: Vec<OrderAny>) -> anyhow::Result<()> {
         let client = Some(ClientId::new("SAXO"));
         match orders.len() {
-            1 => self.0.submit_order(orders.remove(0), None, client, None),
-            2 => self.0.submit_order_list(orders, None, client, None),
+            1 => self
+                .0
+                .submit_order(orders.remove(0), None, client, self.1.take()),
+            2 => self
+                .0
+                .submit_order_list(orders, None, client, self.1.take()),
             _ => anyhow::bail!("Human: invalid order count"),
         }
     }
@@ -34,7 +38,8 @@ impl<S: Strategy + StrategyNative> Sink for NautilusSink<'_, S> {
         )
     }
     fn cancel(&mut self, key: ClientOrderId) -> anyhow::Result<()> {
-        self.0.cancel_order(key, Some(ClientId::new("SAXO")), None)
+        self.0
+            .cancel_order(key, Some(ClientId::new("SAXO")), self.1.take())
     }
 }
 fn check_kill(path: &Path) -> anyhow::Result<()> {

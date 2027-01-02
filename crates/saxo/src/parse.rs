@@ -148,8 +148,11 @@ pub fn order_ids(json: &str) -> Result<PlacedIds, serde_json::Error> {
         related: placed.orders.into_iter().map(|p| p.order_id).collect(),
     })
 }
+pub(crate) fn ambiguous(status: u16) -> bool {
+    !matches!(status, 200..=299 | 400..=407 | 410..=499)
+}
 pub fn placement(status: u16, json: &str) -> Result<Placement, serde_json::Error> {
-    if status == 409 {
+    if ambiguous(status) {
         Ok(Placement::Unknown)
     } else {
         order_ids(json).map(Placement::Placed)
