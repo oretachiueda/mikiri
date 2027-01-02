@@ -198,7 +198,7 @@ impl Exchange {
     }
 }
 
-fn plan_text(start: OffsetDateTime, stop_only: bool, exit_delay: i64) -> String {
+pub(super) fn plan_text(start: OffsetDateTime, stop_only: bool, exit_delay: i64) -> String {
     // Offset the synthetic day so a run across UTC midnight has the same windows.
     let noon = time::macros::time!(12:00);
     let offset =
@@ -368,6 +368,12 @@ fn scenario(case: Scenario, sample: bool) {
         };
         run_fake(&args);
         if restart_open {
+            assert!(forward_strategy::ensure_flat(&args, &plan).is_err());
+            assert!(
+                !forward_strategy::recovery_references(&args)
+                    .expect("open position")
+                    .is_empty()
+            );
             {
                 let mut exchange = exchange.lock().expect("exchange");
                 assert_eq!(
@@ -385,6 +391,12 @@ fn scenario(case: Scenario, sample: bool) {
             run_fake(&args);
             println!("working stop restart broker writes=0");
         }
+        forward_strategy::ensure_flat(&args, &plan).expect("journal is flat");
+        assert!(
+            forward_strategy::recovery_references(&args)
+                .expect("finished day")
+                .is_empty()
+        );
         let journal = Journal::new(&ledger, LedgerEnv::Sim, &plan, HashSet::new());
         let rows = journal.read().expect("read journal");
         let shape: Vec<_> = rows
@@ -401,6 +413,21 @@ fn scenario(case: Scenario, sample: bool) {
             );
             assert_eq!(rows[1].reason.as_deref(), Some("late"));
             assert!(exchange.lock().expect("exchange").requests.is_empty());
+            // A crash between reservation and the missed entry would require recovery.
+            args.journal = Some(dir.path().join("declaration-only"));
+            let declaration = Journal::new(
+                args.journal.as_ref().expect("path"),
+                LedgerEnv::Sim,
+                &plan,
+                HashSet::new(),
+            );
+            declaration.append(&rows[0]).expect("declaration");
+            assert!(forward_strategy::ensure_flat(&args, &plan).is_err());
+            assert!(
+                !forward_strategy::recovery_references(&args)
+                    .expect("unresolved")
+                    .is_empty()
+            );
             println!("frozen server quote: missed late, broker writes=0");
             return;
         }

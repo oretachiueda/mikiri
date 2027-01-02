@@ -1,11 +1,11 @@
 # Saxo SIM offline refusals
 
-`saxo-node` accepts `check`, `sim-roundtrip`, and `forward` only for SIM. These checks exercise refusals before a browser or network connection using synthetic files.
+`saxo-node` accepts `check`, `sim-roundtrip`, `forward`, and `serve` only for SIM. These checks exercise refusals before a browser or network connection using synthetic files.
 
 ## Sub-features
 
-- All three commands reject live, missing arguments, invalid redirects and key files with permissions other than 600.
-- An existing kill file stops all three commands before login.
+- All four commands reject live, missing arguments, invalid redirects and key files with permissions other than 600.
+- An existing kill file stops all four commands before login.
 
 ## How to get to it (user POV)
 
@@ -102,6 +102,68 @@ with tempfile.TemporaryDirectory(prefix="saxo-forward-offline-") as d:
     assert not journal.exists()
 print("forward-offline-refusals-ok")
 PY_FORWARD
+```
+
+## Serve offline refusals
+
+`serve` keeps one SIM login in memory and starts a fresh `forward` on each event date. Both times use the plan offset. Start must precede every entry window and until must follow every exit window. The child accepts access grants on stdin with `forward --token-stdin`. Never type a token or put one on the command line.
+
+On macOS, `serve` starts `caffeinate -i -s -w` for the lifetime of the supervisor. Closing the laptop lid or unplugging the Mac can still put it to sleep. Closing the terminal lets an active child finish with token updates and stops the supervisor before the next day. If the journal shows an open position or an order declaration without an outcome, exit 6 requires a human to check open orders and the position. If a stop left only an entry declaration, confirm with the broker that no order was sent, then run `forward` once without `--until` or `--dry-run` to record the missed entry before restarting `serve`.
+
+Use absent credentials to exercise the supervisor without opening a browser. Expect exit 2 for invalid options, exit 4 for a kill file and exit 6 for a second supervisor or an unresolved order. The supervisor must leave the journal untouched and create no trading lock.
+
+```bash
+python3 - <<'PY_SERVE'
+import fcntl
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory(prefix="saxo-serve-offline-") as d:
+    root = Path(d)
+    plan, journal, kill = (root / name for name in ("plan.toml", "journal", "kill"))
+    fixture = Path("crates/saxo-node/tests/cli.rs").read_text()
+    plan.write_text(fixture.split('const FORWARD_PLAN: &str = r#"', 1)[1].split('"#;', 1)[0])
+    plan.chmod(0o600)
+    binary = ["target/debug/saxo-node", "serve"]
+    sim = binary + [
+        "--env", "sim", "--plan", str(plan), "--journal", str(journal),
+        "--kill-file", str(kill), "--redirect", "http://localhost:34567/cb",
+        "--app-key-file", str(root / "absent-app"),
+        "--account-key-file", str(root / "absent-account"),
+    ]
+    start, until = ["--start", "03:00:00"], ["--until", "05:00:00"]
+
+    def refuse(args, code, message):
+        before = journal.read_bytes() if journal.exists() else None
+        result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        print(f"serve exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert (result.returncode, result.stdout, result.stderr.strip()) == (code, "", message)
+        assert (journal.read_bytes() if journal.exists() else None) == before
+        assert not (root / "journal.lock").exists()
+
+    refuse(binary + ["--env", "live"], 2, "only sim is allowed")
+    refuse(sim + until, 2, "missing --start")
+    refuse(sim + start, 2, "missing --until")
+    refuse(sim + ["--token-stdin"], 2, "--token-stdin requires forward")
+    refuse(sim + ["--start", "03:10:00"] + until, 2, "--start must be before earliest entry")
+    refuse(sim + start + ["--until", "04:20:00"], 2, "--until must be after latest exit")
+    kill.touch()
+    refuse(sim + start + until, 4, "kill file present")
+    kill.unlink()
+    with (root / "journal.serve.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refuse(sim + start + until, 6, "serve: journal lock unavailable")
+    refuse(sim + start + until, 2, "invalid app key file")
+    journal.write_text(json.dumps({
+        "version": 1, "env": "SIM", "event_id": "A-20980101", "leg": "A",
+        "tokyo_date": "2098-01-01", "action": "declare", "status": "scheduled",
+        "idem_key": "A-20980101-ENTRY-SIM", "side": "Buy", "recorded_at": "2098-01-01T02:00:00Z",
+    }) + "\n")
+    refuse(sim + start + until, 6, "serve: human must check open orders and position")
+print("serve-offline-refusals-ok")
+PY_SERVE
 ```
 
 ## Forward with a fake broker

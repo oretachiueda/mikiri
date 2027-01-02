@@ -316,3 +316,89 @@ fn forward_rejects_invalid_until() {
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn serve_refuses_invalid_windows_and_options_before_login() {
+    let f = Fixture::new();
+    f.write("plan", FORWARD_PLAN, 0o600);
+    let run = |verb: &str, options: &[&str], expected: i32, message: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_saxo-node"))
+            .arg(verb)
+            .args(f.forward_command().get_args().skip(1))
+            .args(options)
+            .output()
+            .expect("run");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected));
+        assert!(output.stdout.is_empty());
+        assert!(error.contains(message), "{error}");
+        assert!(!f.dir.join("journal").exists());
+    };
+    let window = ["--start", "03:00:00", "--until", "05:00:00"];
+    run("serve", &window[2..], 2, "missing --start");
+    run("serve", &window[..2], 2, "missing --until");
+    for (index, value, message) in [
+        (1, "03:10:00", "before earliest entry"),
+        (3, "04:20:00", "after latest exit"),
+        (1, "3:00", "invalid --start"),
+        (3, "25:00:00", "invalid --until"),
+    ] {
+        let mut bad = window;
+        bad[index] = value;
+        run("serve", &bad, 2, message);
+    }
+    for verb in ["serve", "check", "sim-roundtrip"] {
+        run(
+            verb,
+            &["--token-stdin"],
+            2,
+            "--token-stdin requires forward",
+        );
+    }
+    run("forward", &window, 2, "--start requires serve");
+    let live = Command::new(env!("CARGO_BIN_EXE_saxo-node"))
+        .args(["serve", "--env", "live"])
+        .output()
+        .expect("run");
+    assert_eq!(live.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&live.stderr).contains("only sim is allowed"));
+    run("serve", &window, 2, "invalid app key file");
+    f.write("kill", "", 0o600);
+    run("serve", &window, 4, "kill file present");
+}
+
+#[test]
+fn fed_forward_rejects_malformed_input_without_browser_or_echo() {
+    use std::{io::Write, process::Stdio};
+    let f = Fixture::new();
+    f.write("plan", FORWARD_PLAN, 0o600);
+    // Occupy the callback port: even an accidental interactive login cannot launch a browser.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saxo-node"))
+        .args(["forward", "--token-stdin", "--dry-run", "--plan"])
+        .arg(f.dir.join("plan"))
+        .arg("--journal")
+        .arg(f.dir.join("journal"))
+        .args(
+            f.command_with_redirect(&format!("http://localhost:{port}/cb"))
+                .get_args()
+                .skip(1),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("pipe")
+        .write_all(b"malformed-synthetic-grant\n")
+        .expect("write");
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stderr, b"invalid token response\n");
+    assert!(output.stdout.is_empty());
+    assert!(!f.dir.join("journal").exists());
+}

@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::PermissionsExt,
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use crate::env::{Env, LIVE_ENABLED, LiveDisabled};
@@ -213,6 +213,10 @@ pub async fn wait_for_code(
     .map_err(|_| AuthError::Timeout)?
 }
 
+mod session;
+use session::Lifetime;
+pub use session::{AccessGrant, Feed, Refresh};
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -226,6 +230,7 @@ pub struct Tokens {
     verifier: String,
     access_until: Instant,
     refresh_until: Instant,
+    wall: Lifetime,
 }
 impl fmt::Debug for Tokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -234,6 +239,14 @@ impl fmt::Debug for Tokens {
 }
 impl Tokens {
     fn parse(body: &[u8], verifier: String, now: Instant) -> Result<Self, AuthError> {
+        Self::parse_at(body, verifier, now, SystemTime::now())
+    }
+    fn parse_at(
+        body: &[u8],
+        verifier: String,
+        now: Instant,
+        start: SystemTime,
+    ) -> Result<Self, AuthError> {
         let response: TokenResponse =
             serde_json::from_slice(body).map_err(|_| AuthError::InvalidTokens)?;
         if response.access_token.is_empty()
@@ -244,6 +257,11 @@ impl Tokens {
             return Err(AuthError::InvalidTokens);
         }
         Ok(Self {
+            wall: Lifetime::new(
+                start,
+                response.expires_in,
+                response.refresh_token_expires_in,
+            )?,
             access: response.access_token,
             refresh: response.refresh_token,
             verifier,
@@ -255,8 +273,27 @@ impl Tokens {
                 .ok_or(AuthError::InvalidTokens)?,
         })
     }
+    fn refresh_body(&self) -> Vec<u8> {
+        form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &self.refresh),
+            ("code_verifier", &self.verifier),
+        ])
+    }
 }
-pub struct TokenManager {
+
+pub enum TokenManager {
+    Local(Box<Login>),
+    Fed(Feed),
+}
+
+impl fmt::Debug for TokenManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenManager(..)")
+    }
+}
+
+pub struct Login {
     client: HttpClient,
     base: String,
     tokens: Tokens,
@@ -269,11 +306,35 @@ impl TokenManager {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(access: &str) -> Self {
+        Self::Local(Box::new(Login::for_tests(access)))
+    }
+    pub async fn access(&mut self, now: Instant) -> Result<&str, AuthError> {
+        match self {
+            Self::Local(login) => login.access(now).await,
+            Self::Fed(feed) => feed.access().await,
+        }
+    }
+    pub async fn exchange(
+        env: Env,
+        key: &AppKey,
+        pkce: Pkce,
+        redirect: &RedirectUri,
+        code: Code,
+    ) -> Result<Self, AuthError> {
+        Ok(Self::Local(Box::new(
+            Login::exchange(env, key, pkce, redirect, code).await?,
+        )))
+    }
+}
+impl Login {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(access: &str) -> Self {
         let now = Instant::now();
         Self {
             client: Self::client().expect("client"),
             base: "http://127.0.0.1".to_owned(),
             tokens: Tokens {
+                wall: Lifetime::new(SystemTime::now(), 3600, 3600).expect("lifetime"),
                 access: access.to_owned(),
                 refresh: "refresh".to_owned(),
                 verifier: "verifier".to_owned(),
@@ -317,8 +378,11 @@ impl TokenManager {
             ("redirect_uri", &redirect.0),
             ("code_verifier", &pkce.verifier),
         ]);
-        let response = post(&client, &base, body).await?;
-        let tokens = Tokens::parse(&response, pkce.verifier, Instant::now())?;
+        let start = SystemTime::now();
+        let response = post(&client, &base, body)
+            .await
+            .map_err(|_| AuthError::Failed)?;
+        let tokens = Tokens::parse_at(&response, pkce.verifier, Instant::now(), start)?;
         Ok(Self {
             client,
             base,
@@ -339,11 +403,7 @@ impl TokenManager {
             return Err(AuthError::LoginNeeded);
         }
         if self.tokens.access_until.saturating_duration_since(now) < Duration::from_secs(120) {
-            let body = form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &self.tokens.refresh),
-                ("code_verifier", &self.tokens.verifier),
-            ]);
+            let body = self.tokens.refresh_body();
             let result = post(&self.client, &self.base, body).await.and_then(|body| {
                 Tokens::parse(&body, self.tokens.verifier.clone(), Instant::now())
             });
@@ -381,6 +441,9 @@ async fn post(client: &HttpClient, base: &str, body: Vec<u8>) -> Result<bytes::B
         )
         .await
         .map_err(|_| AuthError::Failed)?;
+    if response.status.is_client_error() && response.status.as_u16() != 429 {
+        return Err(AuthError::Refused);
+    }
     if !response.status.is_success() {
         return Err(AuthError::Failed);
     }
@@ -484,7 +547,8 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for body in responses {
+            for response in responses {
+                let (status, body) = response.split_once('|').unwrap_or(("200 OK", response));
                 let (mut stream, _) = listener.accept().await.expect("accept");
                 let mut buf = Vec::new();
                 loop {
@@ -510,7 +574,7 @@ mod tests {
                     }
                 }
                 requests.push(String::from_utf8(buf).expect("utf8"));
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.expect("write");
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.expect("write");
             }
             requests
         });
@@ -533,10 +597,9 @@ mod tests {
         let pkce = Pkce::new();
         let verifier = pkce.verifier.clone();
         let redirect = RedirectUri::new("http://localhost:1234/cb").expect("redirect");
-        let mut manager =
-            TokenManager::exchange_at(base, &key, pkce, &redirect, Code("code".into()))
-                .await
-                .expect("exchange");
+        let mut manager = Login::exchange_at(base, &key, pkce, &redirect, Code("code".into()))
+            .await
+            .expect("exchange");
         assert_eq!(
             manager.access(Instant::now()).await.expect("refresh"),
             "new_access"
@@ -549,8 +612,8 @@ mod tests {
         assert!(!format!("{:?}", manager.tokens).contains("new_access"));
         assert!(!format!("{key:?}").contains(&key.0));
         let (base, task) = server(vec!["{}", NEW]).await;
-        let mut manager = TokenManager {
-            client: TokenManager::client().expect("client"),
+        let mut manager = Login {
+            client: Login::client().expect("client"),
             base,
             tokens: Tokens::parse(VALID.as_bytes(), "verifier".into(), Instant::now())
                 .expect("tokens"),
@@ -578,6 +641,99 @@ mod tests {
         );
         assert_eq!(task.await.expect("task").len(), 1);
     }
+    #[tokio::test]
+    async fn supervisor_retries_through_access_expiry_and_rotates() {
+        let (base, requests) = server(vec!["429 Busy|", "503 Down|", NEW, VALID]).await;
+        let mut login = Login::for_tests("synthetic");
+        let start = SystemTime::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        login.base = base;
+        login.tokens = Tokens::parse_at(VALID.as_bytes(), "verifier".into(), Instant::now(), start)
+            .expect("tokens");
+        assert_eq!(login.refresh_at(at(29)), Refresh::Wait);
+        assert_eq!(login.refresh_at(at(30)), Refresh::Due);
+        assert_eq!(login.refresh_at(at(3600)), Refresh::Lost);
+        for time in [30, 60] {
+            assert_eq!(login.renew(at(time)).await, Err(AuthError::Failed));
+            assert_eq!(login.refresh_at(at(time + 1)), Refresh::Wait);
+        }
+        assert!(!login.grant().valid_at(at(75)));
+        login.renew(at(75)).await.expect("recover");
+        assert!(login.grant().valid_at(at(75)));
+        assert_eq!(login.refresh_at(at(1874)), Refresh::Wait);
+        login.renew(at(1875)).await.expect("rotate");
+        let requests = requests.await.expect("requests");
+        assert!(
+            requests[..3]
+                .iter()
+                .all(|r| r.contains("refresh_token=old_refresh"))
+        );
+        assert!(requests[3].contains("refresh_token=new_refresh"));
+    }
+
+    #[tokio::test]
+    async fn supervisor_never_retries_refusal_or_malformed_success() {
+        for response in ["400 Bad|", "401 Refused|", "403 Forbidden|", "{}"] {
+            let (base, requests) = server(vec![response]).await;
+            let mut login = Login::for_tests("synthetic");
+            login.base = base;
+            let now = SystemTime::now() + Duration::from_secs(1801);
+            assert_eq!(login.renew(now).await, Err(AuthError::LoginNeeded));
+            assert_eq!(login.refresh_at(now), Refresh::Lost);
+            assert_eq!(login.renew(now).await, Err(AuthError::LoginNeeded));
+            assert_eq!(requests.await.expect("requests").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_clock_table() {
+        const RESPONSE: &str = r#"{"access_token":"access","refresh_token":"rotated","expires_in":1200,"refresh_token_expires_in":3600}"#;
+        let at = |h: u64, m: u64, s: u64| {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(h * 3600 + m * 60 + s)
+        };
+        for (recover, attempts, last) in [(false, 200, at(5, 11, 45)), (true, 61, at(4, 37, 0))] {
+            let mut replies = vec!["503 Busy|"; attempts];
+            if recover {
+                replies[attempts - 1] = RESPONSE;
+            }
+            let (base, requests) = server(replies).await;
+            let mut login = Login::for_tests("synthetic");
+            login.base = base;
+            login.tokens = Tokens::parse_at(
+                RESPONSE.as_bytes(),
+                "verifier".into(),
+                Instant::now(),
+                at(4, 12, 0),
+            )
+            .expect("tokens");
+            let mut times = Vec::new();
+            let mut now = at(4, 12, 0);
+            while now < at(5, 12, 0) {
+                assert_eq!(login.grant().valid_at(now), now < at(4, 32, 0));
+                if login.refresh_at(now) == Refresh::Due {
+                    times.push(now);
+                    if login.renew(now).await.is_ok() {
+                        break;
+                    }
+                }
+                now += Duration::from_secs(1);
+            }
+            assert_eq!(times.first(), Some(&at(4, 22, 0)));
+            assert_eq!(times.last(), Some(&last));
+            assert_eq!(times.len(), attempts);
+            assert_eq!(requests.await.expect("requests").len(), attempts);
+            if recover {
+                assert_eq!(login.refresh_at(at(4, 46, 59)), Refresh::Wait);
+                assert_eq!(login.refresh_at(at(4, 47, 0)), Refresh::Due);
+                assert!(login.grant().valid_at(at(4, 56, 59)));
+                assert!(!login.grant().valid_at(at(4, 57, 0)));
+            } else {
+                assert_eq!(login.refresh_at(at(5, 11, 59)), Refresh::Wait);
+                assert_eq!(login.refresh_at(at(5, 12, 0)), Refresh::Lost);
+            }
+        }
+    }
+
     #[test]
     fn live_and_key_permissions() {
         let file = tempfile::NamedTempFile::new().expect("file");
