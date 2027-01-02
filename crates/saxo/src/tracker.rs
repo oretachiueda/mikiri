@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 pub(crate) struct Tracked {
     pub order: OrderAny,
     pub venue_id: Option<String>,
+    pub pending_change: Option<nautilus_core::UUID4>,
     seen: HashSet<String>,
     accepted: bool,
     filled: u64,
@@ -31,6 +32,7 @@ impl Tracked {
         Self {
             order,
             venue_id,
+            pending_change: None,
             seen: HashSet::new(),
             accepted: false,
             filled: 0,
@@ -119,7 +121,8 @@ pub(crate) async fn poll(
         let fate = parse::fate(json, &id);
         let mut sorted: Vec<_> = rows
             .iter()
-            .filter(|r| r["OrderId"].as_str() == Some(&id))
+            // Filter before deduplication. Confirmation can reuse the request log ID.
+            .filter(|r| r["OrderId"].as_str() == Some(&id) && parse::activity_evidence(r))
             .collect();
         sorted.sort_by(|a, b| {
             a["ActivityTime"]
@@ -195,6 +198,26 @@ pub(crate) async fn poll(
             } else {
                 None
             };
+            // A reference or an intermediate activity alone is not proof
+            // that a protective stop is working.
+            if fill.is_none()
+                && !matches!(
+                    row["Status"].as_str(),
+                    Some(
+                        "Placed"
+                            | "Changed"
+                            | "Fill"
+                            | "PartialFill"
+                            | "FinalFill"
+                            | "Cancelled"
+                            | "Expired"
+                            | "DoneForDay"
+                            | "Rejected"
+                    )
+                )
+            {
+                continue;
+            }
             if !tracked.accepted {
                 emitter.emit_order_accepted(&tracked.order, venue, time);
                 tracked.accepted = true;
@@ -223,6 +246,7 @@ pub(crate) async fn poll(
                         .and_then(|p| Price::new_checked(p, 3).ok())
                     {
                         let is_stop = tracked.order.order_type() == OrderType::StopMarket;
+                        tracked.pending_change = None;
                         emitter.emit_order_updated(
                             &tracked.order,
                             venue,
@@ -256,7 +280,12 @@ pub(crate) async fn poll(
                     true
                 }
                 Some("Rejected") => {
-                    emitter.emit_order_rejected(&tracked.order, "Saxo rejected order", time, false);
+                    emitter.emit_order_rejected(
+                        &tracked.order,
+                        crate::execution::REJECTED,
+                        time,
+                        false,
+                    );
                     terminal = true;
                     true
                 }
@@ -420,6 +449,27 @@ mod tests {
         value
     }
     #[tokio::test]
+    async fn pending_activity_does_not_confirm_protective_stop() {
+        let mut value = fixture();
+        let rows = value["Data"].as_array_mut().expect("data");
+        rows.truncate(1);
+        rows[0]["Status"] = "Pending".into();
+        let (events, retained) = run_history(value, true).await;
+        assert!(retained && events.is_empty());
+    }
+    #[tokio::test]
+    async fn unfamiliar_activity_cannot_hide_a_fill_before_cancellation() {
+        let mut value = partial_then_final();
+        value["Data"][1]["Status"] = "Pending".into();
+        let last = &mut value["Data"][2];
+        last["Status"] = "Cancelled".into();
+        last.as_object_mut().expect("last").remove("FilledAmount");
+        let (events, retained) = run_history(value, true).await;
+        assert!(!retained);
+        assert!(matches!(&events[1],OrderEventAny::Filled(e) if e.last_qty==Quantity::from(400)));
+        assert!(matches!(&events[2], OrderEventAny::Canceled(_)));
+    }
+    #[tokio::test]
     async fn partial_fill_then_final_books_only_increments() {
         let (events, retained) = run_history(partial_then_final(), false).await;
         assert!(!retained);
@@ -461,6 +511,7 @@ mod tests {
             let rows = value["Data"].as_array_mut().expect("data");
             rows.truncate(1);
             rows[0]["Status"] = status.into();
+            rows[0]["SubStatus"] = "Confirmed".into();
             let (events, retained) = run_history(value, false).await;
             assert!(!retained);
             assert_eq!(events.len(), 2);
@@ -475,6 +526,7 @@ mod tests {
             let rows = value["Data"].as_array_mut().expect("data");
             rows.truncate(1);
             rows[0]["Status"] = "Changed".into();
+            rows[0]["SubStatus"] = "Confirmed".into();
             rows[0]["Price"] = 145.911.into();
             let (events, retained) = run_history(value, stop).await;
             assert!(retained);

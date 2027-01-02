@@ -70,6 +70,10 @@ pub(crate) fn positions(
     let mut net = 0.0;
     for row in rows(value)? {
         let base = row.get("PositionBase").context("missing PositionBase")?;
+        ensure!(
+            base["Uic"].as_u64().is_some() && base["AssetType"].as_str().is_some(),
+            "invalid position instrument"
+        );
         if !supported(base) {
             continue;
         }
@@ -140,6 +144,16 @@ pub(crate) fn open_orders(
         if !supported(row) {
             continue;
         }
+        // The portfolio endpoint uses Working without an activity sub-status.
+        // An ambiguous snapshot must never be silently dropped as if absent.
+        ensure!(
+            matches!(
+                (text(row, "Status")?, row.get("SubStatus")),
+                ("Working", None)
+            ) || (matches!(text(row, "Status")?, "Working" | "Placed" | "Changed")
+                && row["SubStatus"] == "Confirmed"),
+            "unconfirmed open order"
+        );
         let kind = match text(row, "OpenOrderType")? {
             "Stop" => OrderType::StopMarket,
             "Market" => OrderType::Market,
@@ -247,7 +261,7 @@ pub(crate) fn history_order(
     use nautilus_model::orders::Order;
     let activity: Vec<_> = rows(value)?
         .iter()
-        .filter(|r| r["OrderId"].as_str() == Some(id))
+        .filter(|r| r["OrderId"].as_str() == Some(id) && crate::parse::activity_evidence(r))
         .collect();
     history_report(
         activity,
@@ -265,7 +279,10 @@ pub(crate) fn recovery_orders(
 ) -> anyhow::Result<Vec<OrderStatusReport>> {
     let mut orders = std::collections::HashMap::<_, Vec<_>>::new();
     for row in rows(value)? {
-        if supported(row) && client(row).is_some_and(|id| references.contains(&id)) {
+        if supported(row)
+            && client(row).is_some_and(|id| references.contains(&id))
+            && crate::parse::activity_evidence(row)
+        {
             orders.entry(text(row, "OrderId")?).or_default().push(row);
         }
     }
@@ -373,6 +390,43 @@ mod tests {
     use super::*;
     fn response(raw: &str) -> Value {
         serde_json::from_str::<Value>(raw).expect("fixture")["response"].clone()
+    }
+    #[test]
+    fn review_restart_between_request_and_confirmation() {
+        let mut row = serde_json::json!({"Status":"Placed","SubStatus":"Confirmed",
+            "ActivityTime":"2098-01-01T03:00:00+01:00","LogId":"1","OrderId":"71",
+            "Uic":42,"AssetType":"FxSpot","OrderType":"Stop","Price":123.456,
+            "Amount":1000,"BuySell":"Buy","ExternalReference":"synthetic"});
+        let mut data = serde_json::json!({"Data":[row,null]});
+        let refs = [ClientOrderId::from("synthetic")].into_iter().collect();
+        let recover = |value: &Value| {
+            recovery_orders(value, &refs, AccountId::from("SAXO-001"), 0.into()).expect("restart")
+        };
+        row["LogId"] = "2".into();
+        row["Status"] = "Cancelled".into();
+        for sub in [Value::Null, "Requested".into(), "Other".into()] {
+            row["SubStatus"] = sub;
+            data["Data"][1] = row.clone();
+            assert_eq!(recover(&data)[0].order_status, OrderStatus::Accepted);
+            assert!(matches!(
+                crate::parse::fate(&data.to_string(), "71"),
+                crate::parse::Fate::Working { .. }
+            ));
+        }
+        data["Data"][1]["SubStatus"] = "Confirmed".into();
+        assert_eq!(recover(&data)[0].order_status, OrderStatus::Canceled);
+    }
+
+    #[test]
+    fn review_open_snapshot_requires_a_working_order() {
+        let mut value = response(include_str!(
+            "../tests/fixtures/get_port_v1_orders_me_1.json"
+        ));
+        for status in ["Placed", "Changed", "Cancelled", "Working"] {
+            value["Data"][0]["Status"] = status.into();
+            value["Data"][0]["SubStatus"] = "Requested".into();
+            assert!(open_orders(&value, AccountId::from("SAXO-001"), 0.into()).is_err());
+        }
     }
     #[test]
     fn open_stop_yields_one_order_status() {

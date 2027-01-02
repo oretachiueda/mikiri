@@ -18,8 +18,8 @@ pub enum Refresh {
 
 pub(super) struct Lifetime {
     next: SystemTime,
-    access: SystemTime,
-    refresh: SystemTime,
+    pub(super) access: SystemTime,
+    pub(super) refresh: SystemTime,
 }
 
 impl Lifetime {

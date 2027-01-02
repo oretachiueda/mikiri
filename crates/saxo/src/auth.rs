@@ -238,6 +238,7 @@ impl fmt::Debug for Tokens {
     }
 }
 impl Tokens {
+    #[cfg(test)]
     fn parse(body: &[u8], verifier: String, now: Instant) -> Result<Self, AuthError> {
         Self::parse_at(body, verifier, now, SystemTime::now())
     }
@@ -298,8 +299,23 @@ pub struct Login {
     base: String,
     tokens: Tokens,
     failed: bool,
+    refresh_failing: bool,
 }
 impl TokenManager {
+    #[cfg(feature = "test-support")]
+    pub fn expiring_for_tests(base: String, expires: Instant) -> Self {
+        let mut login = Login::for_tests("synthetic");
+        login.tokens.access_until = expires;
+        login.base = base;
+        Self::Local(Box::new(login))
+    }
+    #[cfg(test)]
+    pub(crate) fn expired_for_test(base: String) -> Self {
+        let mut login = Login::for_tests("synthetic");
+        login.tokens.access_until = Instant::now();
+        login.base = base;
+        Self::Local(Box::new(login))
+    }
     #[cfg(test)]
     pub(crate) fn test_token() -> Self {
         Self::for_tests("test-token")
@@ -342,6 +358,7 @@ impl Login {
                 refresh_until: now + Duration::from_secs(3600),
             },
             failed: false,
+            refresh_failing: false,
         }
     }
     fn client() -> Result<HttpClient, AuthError> {
@@ -388,33 +405,57 @@ impl Login {
             base,
             tokens,
             failed: false,
+            refresh_failing: false,
         })
     }
     pub async fn access(&mut self, now: Instant) -> Result<&str, AuthError> {
+        use std::io::Write as _;
         if self.failed {
-            self.failed = true;
             return Err(AuthError::LoginNeeded);
         }
-        if now >= self.tokens.refresh_until {
-            if now < self.tokens.access_until {
+        let wall = SystemTime::now();
+        if now >= self.tokens.refresh_until || wall >= self.tokens.wall.refresh {
+            if now < self.tokens.access_until && wall < self.tokens.wall.access {
                 return Ok(&self.tokens.access);
             }
             self.failed = true;
             return Err(AuthError::LoginNeeded);
         }
-        if self.tokens.access_until.saturating_duration_since(now) < Duration::from_secs(120) {
-            let body = self.tokens.refresh_body();
-            let result = post(&self.client, &self.base, body).await.and_then(|body| {
-                Tokens::parse(&body, self.tokens.verifier.clone(), Instant::now())
-            });
+        let remaining = self.tokens.access_until.saturating_duration_since(now).min(
+            self.tokens
+                .wall
+                .access
+                .duration_since(wall)
+                .unwrap_or_default(),
+        );
+        if remaining < Duration::from_secs(120) {
+            let result = post(&self.client, &self.base, self.tokens.refresh_body())
+                .await
+                .and_then(|body| Tokens::parse_at(&body, self.tokens.verifier.clone(), now, wall));
+            if result.is_err() && !self.refresh_failing {
+                let _ = writeln!(std::io::stderr(), "Saxo token refresh failed");
+                self.refresh_failing = true;
+            }
             match result {
-                Ok(tokens) => self.tokens = tokens,
-                Err(_) if now.max(Instant::now()) < self.tokens.access_until => {}
+                Ok(tokens) => {
+                    self.tokens = tokens;
+                    if self.refresh_failing {
+                        let _ = writeln!(std::io::stderr(), "Saxo token refresh recovered");
+                        self.refresh_failing = false;
+                    }
+                }
+                // Return promptly. The next caller retries without sleeping under the lock.
+                Err(AuthError::Failed) => {}
                 Err(_) => {
                     self.failed = true;
                     return Err(AuthError::LoginNeeded);
                 }
             }
+        }
+        if now.max(Instant::now()) >= self.tokens.access_until
+            || SystemTime::now() >= self.tokens.wall.access
+        {
+            return Err(AuthError::Failed);
         }
         Ok(&self.tokens.access)
     }
@@ -611,13 +652,14 @@ mod tests {
         assert!(requests[1].contains(&format!("code_verifier={verifier}")));
         assert!(!format!("{:?}", manager.tokens).contains("new_access"));
         assert!(!format!("{key:?}").contains(&key.0));
-        let (base, task) = server(vec!["{}", NEW]).await;
+        let (base, task) = server(vec!["503 Down|", NEW]).await;
         let mut manager = Login {
             client: Login::client().expect("client"),
             base,
             tokens: Tokens::parse(VALID.as_bytes(), "verifier".into(), Instant::now())
                 .expect("tokens"),
             failed: false,
+            refresh_failing: false,
         };
         assert_eq!(
             manager.access(Instant::now()).await.expect("old"),
@@ -640,6 +682,52 @@ mod tests {
             Err(AuthError::LoginNeeded)
         );
         assert_eq!(task.await.expect("task").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn regression_local_refresh_recovers_after_two_minutes() {
+        let (base, requests) = server(vec!["429 Busy|", "503 Down|", NEW]).await;
+        let mut login = Login::for_tests("synthetic");
+        login.base = base;
+        let now = Instant::now();
+        login.tokens.access_until = now + Duration::from_secs(30);
+        assert_eq!(login.access(now).await, Ok("synthetic"));
+        assert!(login.access(now + Duration::from_secs(60)).await.is_err());
+        assert_eq!(
+            login.access(now + Duration::from_secs(120)).await,
+            Ok("new_access")
+        );
+        assert_eq!(requests.await.expect("requests").len(), 3);
+    }
+    #[tokio::test]
+    async fn local_refresh_refusal_is_final_and_transport_loss_is_not() {
+        for response in ["400 Bad|", "401 Refused|", "{}"] {
+            let (base, requests) = server(vec![response]).await;
+            let mut login = Login::for_tests("synthetic");
+            login.base = base;
+            login.tokens.access_until = Instant::now() + Duration::from_secs(30);
+            for _ in 0..2 {
+                assert_eq!(
+                    login.access(Instant::now()).await,
+                    Err(AuthError::LoginNeeded)
+                );
+            }
+            assert_eq!(requests.await.expect("requests").len(), 1);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let mut login = Login::for_tests("synthetic");
+        login.base = format!("http://{}", listener.local_addr().expect("address"));
+        drop(listener);
+        let now = Instant::now();
+        login.tokens.access_until = now;
+        assert_eq!(login.access(now).await, Err(AuthError::Failed));
+        let (base, requests) = server(vec![NEW]).await;
+        login.base = base;
+        assert_eq!(
+            login.access(now + Duration::from_secs(120)).await,
+            Ok("new_access")
+        );
+        assert_eq!(requests.await.expect("requests").len(), 1);
     }
     #[tokio::test]
     async fn supervisor_retries_through_access_expiry_and_rotates() {

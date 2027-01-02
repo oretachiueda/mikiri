@@ -108,7 +108,7 @@ PY_FORWARD
 
 `serve` keeps one SIM login in memory and starts a fresh `forward` on each event date. Both times use the plan offset. Start must precede every entry window and until must follow every exit window. The child accepts access grants on stdin with `forward --token-stdin`. Never type a token or put one on the command line.
 
-On macOS, `serve` starts `caffeinate -i -s -w` for the lifetime of the supervisor. Closing the laptop lid or unplugging the Mac can still put it to sleep. Closing the terminal lets an active child finish with token updates and stops the supervisor before the next day. If the journal shows an open position or an order declaration without an outcome, exit 6 requires a human to check open orders and the position. If a stop left only an entry declaration, confirm with the broker that no order was sent, then run `forward` once without `--until` or `--dry-run` to record the missed entry before restarting `serve`.
+On macOS, `serve` starts `caffeinate -i -s -w` for the lifetime of the supervisor. Closing the laptop lid or unplugging the Mac can still put it to sleep. Closing the terminal lets an active child finish with token updates and stops the supervisor before the next day. If the journal shows an open position or an order declaration without an outcome, exit 6 requires a human to check open orders and the position. Only a pre-window `reserved` declaration without an `entry_dispatch` correction can be marked missed on restart. An older declaration or a dispatch with no outcome remains unresolved even when history and positions are empty. Check with the broker before resuming.
 
 Use absent credentials to exercise the supervisor without opening a browser. Expect exit 2 for invalid options, exit 4 for a kill file and exit 6 for a second supervisor or an unresolved order. The supervisor must leave the journal untouched and create no trading lock.
 
@@ -177,6 +177,16 @@ cargo nextest run -p saxo-node -p forward -p saxo --locked
 cargo test -p saxo-node --locked forward_frozen_server_quote -- --nocapture
 cargo test -p saxo-node --locked forward_export_sample -- --ignored --nocapture
 ```
+
+For order safety checks use the loopback broker and synthetic windows. A late exit gets 60 seconds from its declaration. A rejection can only retry after a fresh position match. An ambiguous POST or DELETE waits for order activity. A cancellation row reserves its attempts, with retries only before a DELETE could have reached the broker. A stop still unconfirmed 15 seconds after the entry fill produces one alert. If unresolved at exit, expect `Human` and code 6. Reaching `--until` with an open position also requires a human. An entry cannot pass the final HTTP guard outside its window or with a kill file present.
+
+```bash
+cargo nextest run --locked -p saxo-node -p saxo -p forward --success-output immediate -E 'test(review_) | test(order_path_) | test(regression_) | test(kill_file_during_token_wait) | test(closing_risk_never_exceeds_open_units)'
+```
+
+Only confirmed order activity changes the stop state. A requested cancel followed by a fill must produce no closing POST, including after restart. A refused DELETE triggers a fresh activity read. An unconfirmed stop price change or an unsolicited cancellation or expiry alerts once and keeps the scheduled exit. An entry unresolved for 15 seconds alerts once. A missing entry on restart waits at most 60 seconds from dispatch or until the exit window ends, whichever comes first. Human intervention messages include `open_orders` and `position_net` from the node cache.
+
+A failed position lookup retries about once per second without spending an exit key until the window or late grace ends. A verified mismatch stops immediately. Expect one POST for the slow late close. An accepted exit with a 503 response has two POSTs including entry. A rejected exit followed by a fill has three including entry. A stop filling during an ambiguous cancel has no market exit. Zero-fill entries have one DELETE. Partial entries with unverified protection, a position mismatch, exhausted exits and an unconfirmed stop return 6.
 
 The ignored test writes the two-leg synthetic journal to `/tmp/r82-5c-sample.jsonl`.
 

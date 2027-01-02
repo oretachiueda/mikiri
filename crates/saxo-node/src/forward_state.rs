@@ -87,7 +87,8 @@ impl ForwardState {
         let mut rows = Vec::new();
         for leg in &plan.legs {
             if plan.event_dates.contains(&local.date()) && local.time() < leg.entry.start {
-                let row = entry_intent(plan, leg, now)?;
+                let mut row = entry_intent(plan, leg, now)?;
+                row.reason = Some("reserved".into());
                 if !restored.used_keys.contains(&row.idem_key) {
                     rows.push(row);
                 }
