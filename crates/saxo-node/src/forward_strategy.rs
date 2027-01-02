@@ -258,7 +258,11 @@ fn journal<'a>(path: &std::path::Path, plan: &'a Plan) -> Journal<'a> {
     Journal::new(path, Environment::Sim, plan, HashSet::new())
 }
 
-fn replay(journal: &Journal<'_>, rows: &[Row], quote: Option<Quote>) -> anyhow::Result<Replay> {
+pub(super) fn replay(
+    journal: &Journal<'_>,
+    rows: &[Row],
+    quote: Option<Quote>,
+) -> anyhow::Result<Replay> {
     let bids = rows
         .iter()
         .filter(|row| row.action == Record::Entry)
@@ -314,7 +318,7 @@ fn protective(plan: &Plan, row: &Row) -> bool {
             .any(|l| l.name == row.leg && l.stop.enabled)
 }
 
-fn trade_action(plan: &Plan, intent: &Row) -> Record {
+pub(super) fn trade_action(plan: &Plan, intent: &Row) -> Record {
     if protective(plan, intent) {
         Record::StopExit
     } else if intent.idem_key.ends_with("-ENTRY-SIM") {

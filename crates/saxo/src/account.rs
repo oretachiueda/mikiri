@@ -23,6 +23,14 @@ pub fn check(
     instrument_json: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     parse::facts(client_json, instrument_json)?;
+    check_account(accounts_json, account_key, env)
+}
+
+pub fn check_account(
+    accounts_json: &str,
+    account_key: &str,
+    env: Env,
+) -> Result<(), Box<dyn std::error::Error>> {
     let accounts: Accounts = serde_json::from_str(accounts_json)?;
     let matching: Vec<_> = accounts
         .data

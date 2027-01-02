@@ -164,7 +164,10 @@ fn replay(
                 output.attempted.insert((r.leg.clone(), date));
             }
             let state = match (r.status, r.reason.as_deref()) {
-                (Status::Skipped, Some("rejected" | "not_sent")) => OrderState::Refused,
+                (
+                    Status::Skipped,
+                    Some("rejected" | "not_sent" | "not_sent_not_found_at_broker"),
+                ) => OrderState::Refused,
                 // An old restart miss is not proof an exit never reached the broker.
                 (Status::Missed, Some("restart")) if kind == Kind::Exit => OrderState::Unknown,
                 (Status::Partial, Some("canceled" | "expired")) => OrderState::Done,
@@ -194,6 +197,10 @@ fn replay(
                             Action::Entry | Action::Exit | Action::StopExit
                         )
                         && (matches!(other.status, Status::Filled | Status::Skipped)
+                            || (other.action == Action::Entry
+                                && other.status == Status::Missed
+                                && other.reason.as_deref() == Some("not_found_at_broker")
+                                && other.source_sha256.is_some())
                             || (other.status == Status::Partial
                                 && matches!(other.reason.as_deref(), Some("canceled" | "expired"))))
                 }) {

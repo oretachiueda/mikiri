@@ -327,14 +327,30 @@ impl<'a> Journal<'a> {
                 return Err("invalid correction target".into());
             }
         } else {
-            for prior in existing
+            let same_key = existing
                 .iter()
-                .filter(|p| p.correction_of.is_none() && p.idem_key == row.idem_key)
-            {
+                .filter(|p| p.correction_of.is_none() && p.idem_key == row.idem_key);
+            // A SIM kill may recur on the same day. Only a transition from
+            // the opposite control state can reuse a control action.
+            let transition = self.env == Environment::Sim
+                && matches!(
+                    (
+                        same_key
+                            .clone()
+                            .rev()
+                            .find(|p| matches!(p.action, Action::Kill | Action::Resume))
+                            .map(|p| p.action),
+                        row.action,
+                        row.status
+                    ),
+                    (Some(Action::Resume), Action::Kill, Status::Killed)
+                        | (Some(Action::Kill), Action::Resume, Status::Scheduled)
+                );
+            for prior in same_key {
                 if filled(row.status) && filled(prior.status) {
                     return Err("duplicate fill".into());
                 }
-                if prior.action == row.action {
+                if prior.action == row.action && !transition {
                     return Err("duplicate key and action".into());
                 }
             }

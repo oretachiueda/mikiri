@@ -59,6 +59,33 @@ pub(crate) struct WriteGuard<'a> {
     pub kill: Option<&'a std::path::Path>,
     pub entry: Option<(i64, i64)>,
 }
+/// Owns the credentials. A recovery caller can only perform GETs against SIM.
+pub struct SimReader {
+    http: SaxoHttp,
+    tokens: TokenManager,
+}
+
+impl SimReader {
+    pub fn new(login: crate::auth::Login) -> Result<Self, LiveDisabled> {
+        Ok(Self {
+            http: SaxoHttp::new(Env::Sim)?,
+            tokens: TokenManager::Local(Box::new(login)),
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn loopback(port: u16) -> Result<Self, HttpError> {
+        Ok(Self {
+            http: SaxoHttp::build(&format!("http://127.0.0.1:{port}"), 1)?,
+            tokens: TokenManager::for_tests("synthetic-access"),
+        })
+    }
+
+    pub async fn get(&mut self, path: &str) -> Result<Reply, HttpError> {
+        self.http.get(&mut self.tokens, path).await
+    }
+}
+
 pub struct SaxoHttp {
     client: HttpClient,
     base: String,

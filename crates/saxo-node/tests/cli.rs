@@ -412,3 +412,72 @@ fn fed_forward_rejects_malformed_input_without_browser_or_echo() {
     assert!(output.stdout.is_empty());
     assert!(!f.dir.join("journal").exists());
 }
+
+#[test]
+fn recover_requires_interactive_sim_and_both_locks_even_when_killed() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "plan",
+        &FORWARD_PLAN.replace("SYNTH.SAXO", "USD/JPY.SAXO"),
+        0o600,
+    );
+    fixture.write("kill", "present", 0o600);
+    let original = "{\"version\":1,\"env\":\"SIM\",\"event_id\":\"A-20980101\",\"leg\":\"A\",\"tokyo_date\":\"2098-01-01\",\"action\":\"kill\",\"idem_key\":\"A-20980101-ENTRY-SIM\",\"status\":\"killed\",\"recorded_at\":\"2098-01-01T03:00:00Z\"}\n";
+    fixture.write("journal", original, 0o600);
+    let refuse = |env: &str, extra: &[&str], code, reason: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_saxo-node"))
+            .current_dir(&fixture.dir)
+            .args([
+                "recover",
+                "--env",
+                env,
+                "--plan",
+                "plan",
+                "--journal",
+                "journal",
+                "--app-key-file",
+                "absent-app",
+                "--account-key-file",
+                "absent-account",
+                "--kill-file",
+                "kill",
+                "--redirect",
+                "http://localhost:34567/cb",
+            ])
+            .args(extra)
+            .output()
+            .expect("run recover");
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read(fixture.dir.join("journal")).expect("read"),
+            original.as_bytes()
+        );
+        assert_eq!(
+            fs::read(fixture.dir.join("kill")).expect("kill"),
+            b"present"
+        );
+    };
+    refuse("live", &[], 2, "only sim");
+    for opts in [
+        &["--dry-run"][..],
+        &["--token-stdin"],
+        &["--until", "05:00:00"],
+        &["--start", "03:00:00"],
+    ] {
+        refuse("sim", opts, 2, "");
+    }
+    refuse("sim", &[], 6, "terminal stdin required");
+    for (name, reason) in [
+        ("journal.lock", "journal lock"),
+        ("journal.serve.lock", "serve lock"),
+    ] {
+        let lock = fs::File::create(fixture.dir.join(name)).expect("lock file");
+        lock.try_lock().expect("lock");
+        refuse("sim", &[], 6, reason);
+    }
+}

@@ -7,6 +7,7 @@ macro_rules! diagnostic {
 }
 
 mod forward_strategy;
+mod recover;
 mod serve;
 mod strategy;
 use nautilus_common::{enums::Environment, live::get_runtime, logging::logger::LoggerConfig};
@@ -60,6 +61,7 @@ enum Command {
     Check,
     SimRoundtrip,
     Forward,
+    Recover,
 }
 struct Args {
     command: Command,
@@ -88,7 +90,8 @@ fn parse() -> anyhow::Result<(Args, Launch)> {
         Some("check") => Command::Check,
         Some("sim-roundtrip") => Command::SimRoundtrip,
         Some("forward" | "serve") => Command::Forward,
-        _ => anyhow::bail!("expected check, sim-roundtrip, forward or serve"),
+        Some("recover") => Command::Recover,
+        _ => anyhow::bail!("expected check, sim-roundtrip, forward, serve or recover"),
     };
     let mut opts = HashMap::new();
     let mut dry_run = false;
@@ -147,7 +150,7 @@ fn parse() -> anyhow::Result<(Args, Launch)> {
         .map_or(Ok(180), |s| s.parse::<u64>())?;
     anyhow::ensure!((1..=600).contains(&timeout), "invalid timeout");
     anyhow::ensure!(
-        command == Command::Forward
+        matches!(command, Command::Forward | Command::Recover)
             || (!dry_run
                 && !opts.contains_key("--plan")
                 && !opts.contains_key("--journal")
@@ -155,7 +158,13 @@ fn parse() -> anyhow::Result<(Args, Launch)> {
                 && !opts.contains_key("--until")),
         "forward options require forward command"
     );
-    if command == Command::Forward {
+    if command == Command::Recover {
+        anyhow::ensure!(
+            !dry_run && !opts.contains_key("--until") && !opts.contains_key("--out"),
+            "invalid recover option"
+        );
+    }
+    if matches!(command, Command::Forward | Command::Recover) {
         required("--plan")?;
         required("--journal")?;
     }
@@ -212,6 +221,9 @@ fn main() {
 
 fn execute() -> Outcome {
     let (args, launch) = parse().map_err(|e| (2, e.to_string()))?;
+    if args.command == Command::Recover {
+        return recover::run(&args);
+    }
     if args.kill.try_exists().unwrap_or(true) {
         return Err((4, "kill file present".into()));
     }
