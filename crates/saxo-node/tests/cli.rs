@@ -165,6 +165,7 @@ price_increment_milli = 5
 utc_offset_seconds = 3600
 base_capital_milli = 1000000
 halt_threshold_milli = 100
+daily_loss_limit_ppm = 625000
 expires = "2099-01-01"
 event_dates = ["2098-01-01"]
 [blackout]
@@ -266,6 +267,15 @@ fn forward_rejects_bad_plan_before_reading_credentials() {
     let (code, err) = f.forward_output();
     assert_eq!(code, 2);
     assert!(err.contains("permissions"));
+    let old = FORWARD_PLAN.replace("daily_loss_limit_ppm = 625000\n", "");
+    f.write("plan", &old, 0o600);
+    let (code, err) = f.forward_output();
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("missing field `daily_loss_limit_ppm`"),
+        "{err}"
+    );
+    assert!(!f.dir.join("journal").exists());
     f.write(
         "plan",
         &FORWARD_PLAN.replace("2099-01-01", "1969-01-01"),
